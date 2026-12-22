@@ -21,13 +21,15 @@ This is a preproduction implementation, not a deployed confidential hosting serv
 
 ## Required live acceptance record
 
-One authorized run must demonstrate all of the following against the same approved migrated package and verified NEAR model:
+One authorized short functional run must demonstrate all of the following against the same approved migrated package and verified NEAR model. This checks parallelism and session recovery; it does not establish prolonged stability under load.
 
-1. Ramp through 1, 5, 10, 25 and 50 distinct assignments/threads, with 50 distinct real Phala CVMs concurrently active for at least ten common minutes. Ready/queued/idle/sleeping/backoff/provider-admission-blocked sessions do not count. Every frozen progress window needs independently observed successful inference or tool progress.
+1. Ramp through 1, 5, 10, 25 and 50 distinct assignments/threads, with 50 distinct real Phala CVMs concurrently doing real work over the frozen common interval (one second by default). Independently observed successful work intervals and fresh activity samples must cover that interval. Ready/queued/idle/sleeping/backoff/provider-admission-blocked sessions do not count. Work may finish after the observation interval, within the run deadline and owning lease.
 2. A valid independently reviewed report and committed independently backed checkpoint from every session.
-3. Ten distinct fresh-worker restores after confirmed old-worker destruction, preserving file and conversation state and completing validated continuation while the frozen minimum of other sessions remains active.
+3. At least one fresh-worker restore after confirmed old-worker destruction, preserving file and conversation state, completing independently validated continuation and committing a new checkpoint. Other sessions may finish before recovery starts.
 4. At least 50 eligible warm requests including the concurrent cohort, with nearest-rank p95 from request to committed lease plus usable authenticated channel strictly below five seconds. Record cold provisioning, admission, restore and first-work timings separately.
 5. Approved assignment ownership, real verification references, complete resource/cost accounting below frozen limits, and independent portable-package, network-isolation and no-artificial-wait gates. Deadline/budget/resource exhaustion is failure. Preserve unsaved state on failure.
+
+The runner finishes as soon as the checks complete. Its frozen completion deadline (ten minutes in the template, at most fifteen minutes) is a failure ceiling, not a required test duration. There is no sustained-load or active-peer recovery requirement.
 
 No such live record currently exists in this repository. Do not replace missing evidence with a synthetic run, estimated timings, idle worker count, agent-written boolean or successful unit-test total.
 

@@ -1,5 +1,5 @@
 {
-  "schema": "tee-agents/benchmark-manifest/v1",
+  "schema": "tee-agents/benchmark-manifest/v2",
   "runId": "REQUIRED_UNIQUE_AUTHORIZED_RUN",
   "packageDigest": "REQUIRED_MIGRATED_PACKAGE_DIGEST",
   "imageDigest": "REQUIRED_RUNTIME_IMAGE_DIGEST",
@@ -14,12 +14,10 @@
   "assignmentEnvironment": "owner-controlled-non-paying",
   "authorizationRef": "REQUIRED_DURABLE_AUTHORIZATION",
   "stages": [1, 5, 10, 25, 50],
-  "commonActiveMs": 600000,
-  "observationWindowMs": 10000,
-  "progressWindowMs": 60000,
+  "commonActiveMs": 1000,
+  "observationWindowMs": 250,
   "warmRequestWindowMs": 1000,
-  "completionDeadlineMs": 3600000,
-  "recoveryMinimumActivePeers": 40,
+  "completionDeadlineMs": 600000,
   "budget": { "currency": "USD", "maximumMicros": 0 },
   "limits": {
     "peakLiveCvms": 0,

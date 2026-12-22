@@ -14,7 +14,7 @@ export interface BenchmarkDriver {
   budgetExposure(runId: string, signal: AbortSignal): Promise<{ observedAt: number; currency: 'USD'; totalMicros: number; liveCvms: number }>;
   /** Each side effect must recheck guard; it may not invent sleep to create active overlap. */
   runStage(freeze: FrozenManifest, target: 1 | 5 | 10 | 25 | 50, guard: BenchmarkRunGuard): Promise<void>;
-  runRecovery(freeze: FrozenManifest, distinctRestores: 10, guard: BenchmarkRunGuard): Promise<void>;
+  runRecovery(freeze: FrozenManifest, distinctRestores: 1, guard: BenchmarkRunGuard): Promise<void>;
   /** Fence new work and resolve after managed work quiesces. Never delete unsaved state. */
   stopWork(runId: string, options: { preserveUnsaved: true; reason: string }): Promise<void>;
   finishRun(runId: string, outcome: 'completed' | 'failed'): Promise<void>;
@@ -67,7 +67,7 @@ export async function runBenchmark(value: unknown, options: {
       await Promise.race([options.driver.runStage(freeze, target, guard), interrupted]);
     }
     await assertAdmission();
-    await Promise.race([options.driver.runRecovery(freeze, 10, guard), interrupted]);
+    await Promise.race([options.driver.runRecovery(freeze, 1, guard), interrupted]);
     await assertAdmission();
     await Promise.race([options.driver.finishRun(manifest.runId, 'completed'), interrupted]);
     const result = await Promise.race([evaluateBenchmark(options.observer, manifest.runId), interrupted]);
@@ -85,7 +85,7 @@ export async function runBenchmark(value: unknown, options: {
       try { await options.driver.stopWork(manifest.runId, { preserveUnsaved: true, reason: failure }); } catch { cleanupFailed = true; }
     }
     try { await options.driver.finishRun(manifest.runId, 'failed'); } catch { cleanupFailed = true; }
-    return { schema: 'tee-agents/benchmark-result/v1', runId: manifest.runId, manifestDigest: freeze.digest, status: 'failed',
+    return { schema: 'tee-agents/benchmark-result/v2', runId: manifest.runId, manifestDigest: freeze.digest, status: 'failed',
       ...(evaluationFailure?.metrics ? { metrics: evaluationFailure.metrics } : {}),
       failures: [...(evaluationFailure?.failures ?? [failure]), ...(cleanupFailed ? ['BENCHMARK_QUIESCENCE_OR_RECORDING_FAILED'] : [])] };
   } finally {

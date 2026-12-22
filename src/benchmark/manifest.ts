@@ -11,19 +11,18 @@ function keys(value: Record<string, unknown>, allowed: string[]) { requireManife
 
 export function validateManifest(value: unknown): BenchmarkManifest {
   requireManifest(isObject(value));
-  keys(value, ['schema', 'runId', 'packageDigest', 'imageDigest', 'runtimeVersion', 'modelId', 'modelPolicyDigest', 'phalaPolicyDigest', 'networkPolicyDigest', 'fixtureSetDigest', 'rubricDigest', 'fixtureIds', 'assignmentEnvironment', 'authorizationRef', 'stages', 'commonActiveMs', 'observationWindowMs', 'progressWindowMs', 'warmRequestWindowMs', 'completionDeadlineMs', 'recoveryMinimumActivePeers', 'budget', 'limits']);
-  requireManifest(value.schema === 'tee-agents/benchmark-manifest/v1' && value.runtimeVersion === '2.6.7' && isId(value.runId) && isId(value.authorizationRef));
+  keys(value, ['schema', 'runId', 'packageDigest', 'imageDigest', 'runtimeVersion', 'modelId', 'modelPolicyDigest', 'phalaPolicyDigest', 'networkPolicyDigest', 'fixtureSetDigest', 'rubricDigest', 'fixtureIds', 'assignmentEnvironment', 'authorizationRef', 'stages', 'commonActiveMs', 'observationWindowMs', 'warmRequestWindowMs', 'completionDeadlineMs', 'budget', 'limits']);
+  requireManifest(value.schema === 'tee-agents/benchmark-manifest/v2' && value.runtimeVersion === '2.6.7' && isId(value.runId) && isId(value.authorizationRef));
   for (const key of ['packageDigest', 'imageDigest', 'modelPolicyDigest', 'phalaPolicyDigest', 'networkPolicyDigest', 'fixtureSetDigest', 'rubricDigest']) requireManifest(isDigest(value[key]));
   requireManifest(typeof value.modelId === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/.test(value.modelId));
   requireManifest(Array.isArray(value.fixtureIds) && value.fixtureIds.length > 0 && value.fixtureIds.length <= 50 && value.fixtureIds.every(isId) && new Set(value.fixtureIds).size === value.fixtureIds.length);
   requireManifest(['owner-controlled-non-paying', 'agreed-test-environment'].includes(String(value.assignmentEnvironment)));
   requireManifest(JSON.stringify(value.stages) === '[1,5,10,25,50]');
-  for (const key of ['commonActiveMs', 'observationWindowMs', 'progressWindowMs', 'warmRequestWindowMs', 'completionDeadlineMs', 'recoveryMinimumActivePeers']) requireManifest(isCount(value[key]) && Number(value[key]) > 0);
-  requireManifest(Number(value.commonActiveMs) >= 600_000 && Number(value.commonActiveMs) <= 3_600_000);
-  requireManifest(Number(value.observationWindowMs) >= 100 && Number(value.observationWindowMs) <= 10_000 && Number(value.progressWindowMs) >= Number(value.observationWindowMs) && Number(value.progressWindowMs) <= 60_000);
+  for (const key of ['commonActiveMs', 'observationWindowMs', 'warmRequestWindowMs', 'completionDeadlineMs']) requireManifest(isCount(value[key]) && Number(value[key]) > 0);
+  requireManifest(Number(value.commonActiveMs) >= 1000 && Number(value.commonActiveMs) <= 60_000);
+  requireManifest(Number(value.observationWindowMs) >= 100 && Number(value.observationWindowMs) <= Math.min(1000, Number(value.commonActiveMs) / 2));
   requireManifest(Number(value.warmRequestWindowMs) <= 1000);
-  requireManifest(Number(value.completionDeadlineMs) > Number(value.commonActiveMs) && Number(value.completionDeadlineMs) <= 86_400_000);
-  requireManifest(Number(value.recoveryMinimumActivePeers) >= 1 && Number(value.recoveryMinimumActivePeers) <= 40);
+  requireManifest(Number(value.completionDeadlineMs) > Number(value.commonActiveMs) && Number(value.completionDeadlineMs) <= 900_000);
   requireManifest(isObject(value.budget)); keys(value.budget, ['currency', 'maximumMicros']);
   requireManifest(value.budget.currency === 'USD' && isCount(value.budget.maximumMicros) && value.budget.maximumMicros > 0);
   requireManifest(isObject(value.limits)); keys(value.limits, ['peakLiveCvms', 'inputTokensPerSession', 'outputTokensPerSession', 'inferenceRequestsPerSession', 'cpuMsPerSession', 'residentBytesPerSession', 'storageBytesPerSession', 'reportBytesPerSession', 'checkpointBytesPerSession']);

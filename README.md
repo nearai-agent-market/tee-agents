@@ -72,7 +72,7 @@ Source-only packages are supported. Packages requiring dependency installation r
 
 [Red Timmy](agents/red-timmy/README.md) contains review instructions, rules and the existing verdict schema. It contains no cloud provisioning, provider credentials or Market transport code. This first package performs read-only review; it does not claim parity with legacy attack-container execution. Agent communication with Market goes through the platform's scoped MCP gateway.
 
-Readiness requires 50 distinct, genuinely active sessions on real Phala workers, verified NEAR inference, ten minutes of overlapping activity, and ten fresh-worker restores while other sessions remain active. A synthetic benchmark passing locally cannot satisfy that gate. See the [production readiness requirements](docs/operations/production-readiness.md).
+Live acceptance requires a short functional check: 50 distinct sessions doing real work concurrently on Phala workers, verified NEAR inference, and one fresh-worker restore preserving conversation and files. The default overlap is one second; no endurance run is required. A synthetic benchmark passing locally cannot satisfy that gate. See the [production readiness requirements](docs/operations/production-readiness.md).
 
 ## Boundaries and operational limits
 

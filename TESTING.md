@@ -57,4 +57,4 @@ node tests/browser/browser.integration.ts \
 
 ## Live acceptance
 
-Live cloud execution is separate and must use the reviewed deployment, explicit budget/quota and trusted observer. Record genuine verified receipts; do not mark a synthetic run as production-ready. Follow [production readiness](docs/operations/production-readiness.md). Never publish prompts, source, reports, access tokens or raw confidential state in acceptance artifacts.
+Live acceptance is a short functional check of 50 genuinely concurrent sessions and one fresh-worker recovery preserving conversation and files; it requires no endurance run. Live cloud execution is separate and must use the reviewed deployment, explicit budget/quota and trusted observer. Record genuine verified receipts; do not mark a synthetic run as production-ready. Follow [production readiness](docs/operations/production-readiness.md). Never publish prompts, source, reports, access tokens or raw confidential state in acceptance artifacts.

@@ -1,5 +1,5 @@
 export interface BenchmarkManifest {
-  schema: 'tee-agents/benchmark-manifest/v1'; runId: string;
+  schema: 'tee-agents/benchmark-manifest/v2'; runId: string;
   packageDigest: string; imageDigest: string; runtimeVersion: '2.6.7';
   modelId: string; modelPolicyDigest: string; phalaPolicyDigest: string; networkPolicyDigest: string;
   fixtureSetDigest: string; rubricDigest: string;
@@ -7,8 +7,8 @@ export interface BenchmarkManifest {
   assignmentEnvironment: 'owner-controlled-non-paying' | 'agreed-test-environment';
   authorizationRef: string;
   stages: [1, 5, 10, 25, 50];
-  commonActiveMs: number; observationWindowMs: number; progressWindowMs: number; warmRequestWindowMs: number;
-  completionDeadlineMs: number; recoveryMinimumActivePeers: number;
+  commonActiveMs: number; observationWindowMs: number; warmRequestWindowMs: number;
+  completionDeadlineMs: number;
   budget: { currency: 'USD'; maximumMicros: number };
   limits: {
     peakLiveCvms: number; inputTokensPerSession: number; outputTokensPerSession: number;
@@ -93,7 +93,7 @@ export interface BenchmarkObserver {
   verifyAuthority(freeze: FrozenManifest, run: ObservedRun): Promise<void>;
 }
 export interface BenchmarkResult {
-  schema: 'tee-agents/benchmark-result/v1'; runId: string; status: 'passed' | 'failed';
+  schema: 'tee-agents/benchmark-result/v2'; runId: string; status: 'passed' | 'failed';
   manifestDigest?: string; failures: string[];
   metrics?: { participants: number; commonActiveMs: number; restoredThreads: number;
     warmAllocations: number; warmP95Ms: number | null; additionalWarmAllocations: number; additionalWarmP95Ms: number | null;

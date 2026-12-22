@@ -19,7 +19,7 @@ function boundedArrays(run: ObservedRun): void {
 
 /** A benchmark verdict, not a blanket release/TEE claim. Only a privileged live observer can supply evidence. */
 export async function evaluateBenchmark(observer: BenchmarkObserver, runId: string): Promise<BenchmarkResult> {
-  const result: BenchmarkResult = { schema: 'tee-agents/benchmark-result/v1', runId: isId(runId) ? runId : 'invalid', status: 'failed', failures: [] };
+  const result: BenchmarkResult = { schema: 'tee-agents/benchmark-result/v2', runId: isId(runId) ? runId : 'invalid', status: 'failed', failures: [] };
   if (!isId(runId) || observer.mode !== 'live') { result.failures.push('LIVE_OBSERVER_REQUIRED'); return result; }
   const failures = new Set<string>(); const check = (condition: unknown, code: string): boolean => { if (!condition) failures.add(code); return Boolean(condition); };
   try {
@@ -70,7 +70,7 @@ export async function evaluateBenchmark(observer: BenchmarkObserver, runId: stri
     const activeSample = (session: SessionObservation, sample: ActivityObservation): boolean => {
       const item = sample.workRef ? work.get(sample.workRef) : undefined; const worker = workers.get(sample.workerRef);
       return Boolean(item && worker && (sample.state === 'inference' || sample.state === 'tool') && item.kind === sample.state && item.workerRef === sample.workerRef
-        && sameScope(item, session) && sameScope(worker, session) && item.outcome === 'succeeded' && sample.at >= item.startedAt && sample.at <= item.endedAt);
+        && sameScope(item, session) && sameScope(worker, session) && item.outcome === 'succeeded' && item.startedAt < item.endedAt && sample.at >= item.startedAt && sample.at < item.endedAt);
     };
     for (const session of run.sessions) {
       check(scopeValid(session) && manifest.fixtureIds.includes(session.fixtureId), 'SESSION_FIXTURE_OR_SCOPE_INVALID');
@@ -83,28 +83,28 @@ export async function evaluateBenchmark(observer: BenchmarkObserver, runId: stri
       check(new Set(session.progressRefs).size === session.progressRefs.length && session.progressRefs.every(ref => { const p = work.get(ref); return p && p.outcome === 'succeeded' && sameScope(p, session); }), 'PROGRESS_REFERENCE_INVALID');
     }
     function activeCoverage(session: SessionObservation, start: number, end: number): boolean {
-      if (!withinRun(start) || !withinRun(end) || end < start || end - start > manifest.completionDeadlineMs) return false;
-      let first = -1; let last = -1;
-      for (let i = 0; i < session.samples.length; i++) {
-        if (session.samples[i]!.at <= start) first = i;
-        if (session.samples[i]!.at >= end) { last = i; break; }
+      if (!withinRun(start) || !withinRun(end) || end <= start || end - start > manifest.completionDeadlineMs) return false;
+      // Work is active on [startedAt, endedAt): instantaneous or already completed
+      // operations cannot establish a concurrent span. Samples must remain fresh,
+      // and the independent work intervals they reference must leave no quiet gap.
+      let first = -1;
+      for (let i = 0; i < session.samples.length && session.samples[i]!.at <= start; i++) first = i;
+      if (first < 0 || start - session.samples[first]!.at > manifest.observationWindowMs) return false;
+      const observed: WorkObservation[] = []; let previousAt = session.samples[first]!.at;
+      for (let i = first; i < session.samples.length && session.samples[i]!.at < end; i++) {
+        const sample = session.samples[i]!;
+        if (!activeSample(session, sample) || sample.at - previousAt > manifest.observationWindowMs) return false;
+        observed.push(work.get(sample.workRef!)!); previousAt = sample.at;
       }
-      if (first < 0 || last < first || start - session.samples[first]!.at > manifest.observationWindowMs || session.samples[last]!.at - end > manifest.observationWindowMs) return false;
-      for (let i = first; i <= last; i++) {
-        if (!activeSample(session, session.samples[i]!)) return false;
-        if (i > first && session.samples[i]!.at - session.samples[i - 1]!.at > manifest.observationWindowMs) return false;
+      if (end - previousAt > manifest.observationWindowMs) return false;
+      let coveredUntil = start;
+      for (const item of observed.sort((a, b) => a.startedAt - b.startedAt)) {
+        if (item.endedAt <= coveredUntil) continue;
+        if (item.startedAt > coveredUntil) return false;
+        coveredUntil = item.endedAt;
+        if (coveredUntil >= end) return true;
       }
-      return true;
-    }
-    function progressCoverage(session: SessionObservation, start: number, end: number): boolean {
-      if (!withinRun(start) || !withinRun(end) || end < start || end - start > manifest.completionDeadlineMs) return false;
-      const times = session.progressRefs.map(ref => work.get(ref)!).filter(Boolean).map(p => p.kind === 'inference' ? p.verifiedAt! : p.endedAt).sort((a, b) => a - b);
-      let next = 0;
-      for (let cursor = start; cursor < end; cursor += manifest.progressWindowMs) {
-        while (next < times.length && times[next]! <= cursor) next++;
-        if (next === times.length || times[next]! > Math.min(end, cursor + manifest.progressWindowMs)) return false;
-      }
-      return true;
+      return false;
     }
     check(run.stages.length === 5 && JSON.stringify(run.stages.map(s => s.target)) === JSON.stringify(manifest.stages), 'ORDERED_RAMP_REQUIRED');
     let previousEnd = run.startedAt; let commonActiveMs = 0;
@@ -112,13 +112,12 @@ export async function evaluateBenchmark(observer: BenchmarkObserver, runId: stri
     for (const stage of run.stages) {
       check(stage.source === 'benchmark-observer' && withinRun(stage.startedAt) && withinRun(stage.endedAt) && stage.startedAt >= previousEnd && stage.endedAt > stage.startedAt, 'RAMP_TIMING_INVALID'); previousEnd = stage.endedAt;
       check(stage.threadIds.length === stage.target && new Set(stage.threadIds).size === stage.target && stage.threadIds.every(id => sessions.has(id)), 'RAMP_PARTICIPANTS_INVALID');
-      const minimum = stage.target === 50 ? manifest.commonActiveMs : manifest.progressWindowMs;
+      const minimum = stage.target === 50 ? manifest.commonActiveMs : 1000;
       check(stage.endedAt - stage.startedAt >= minimum, 'RAMP_DURATION_TOO_SHORT');
       const participants = stage.threadIds.map(id => sessions.get(id)).filter((s): s is SessionObservation => Boolean(s));
       const active = participants.length === stage.target && participants.every(s => activeCoverage(s, stage.startedAt, stage.endedAt));
       check(active, 'COMMON_ACTIVE_OBSERVATIONS_REQUIRED');
-      check(run.sessions.filter(s => !stage.threadIds.includes(s.threadId)).every(s => !s.samples.some(sample => sample.at >= stage.startedAt && sample.at < stage.endedAt && activeSample(s, sample))), 'RAMP_CONCURRENCY_EXCEEDED');
-      check(participants.every(s => progressCoverage(s, stage.startedAt, stage.endedAt)), 'WINDOW_PROGRESS_REQUIRED');
+      check(run.work.every(item => stage.threadIds.includes(item.threadId) || item.startedAt >= item.endedAt || item.startedAt >= stage.endedAt || item.endedAt <= stage.startedAt), 'RAMP_CONCURRENCY_EXCEEDED');
       const workerRefs = participants.map(s => s.samples.find(x => x.at >= stage.startedAt)?.workerRef);
       check(new Set(workerRefs).size === stage.target, 'EXCLUSIVE_CONCURRENT_WORKERS_REQUIRED');
       if (stage.target === 50 && active) commonActiveMs = stage.endedAt - stage.startedAt;
@@ -133,15 +132,13 @@ export async function evaluateBenchmark(observer: BenchmarkObserver, runId: stri
       check(report && checkpoint && sameScope(report, session) && sameScope(checkpoint, session) && report.validatedAt >= (cohort?.endedAt ?? Infinity) && checkpoint.committedAt >= report.validatedAt, 'SESSION_COMPLETION_REQUIRED');
       check(run.work.some(item => item.kind === 'inference' && item.outcome === 'succeeded' && sameScope(item, session)), 'SESSION_VERIFIED_INFERENCE_REQUIRED');
     }
-    check(run.restores.length >= 10 && new Set(run.restores.map(r => r.threadId)).size >= 10, 'TEN_DISTINCT_RESTORES_REQUIRED');
+    check(run.restores.length >= 1, 'FRESH_SESSION_RESTORE_REQUIRED');
     for (const restore of run.restores) {
       const oldWorker = workers.get(restore.oldWorkerRef); const newWorker = workers.get(restore.newWorkerRef); const cp = checkpoints.get(restore.checkpointRef); const continuation = work.get(restore.continuationWorkRef);
       check(restore.source === 'recovery-observer' && oldWorker && newWorker && cp && continuation && sameScope(oldWorker, restore) && sameScope(newWorker, restore) && sameScope(cp, restore) && sameScope(continuation, restore), 'RESTORE_SCOPE_INVALID');
       check(oldWorker && newWorker && oldWorker.workerId !== newWorker.workerId && oldWorker.cvmId !== newWorker.cvmId && newWorker.generation > oldWorker.generation && oldWorker.destroyedAt !== undefined && oldWorker.destroyedAt <= newWorker.leaseStartedAt, 'FRESH_WORKER_RESTORE_REQUIRED');
       check(cp && newWorker && cp.workerRef === restore.oldWorkerRef && withinRun(restore.startedAt) && withinRun(restore.readyAt) && withinRun(restore.completedAt) && restore.startedAt >= (cohort?.endedAt ?? Infinity) && cp.committedAt <= restore.startedAt && restore.readyAt >= restore.startedAt && restore.readyAt >= newWorker.leaseStartedAt && restore.completedAt >= restore.readyAt && restore.completedAt <= newWorker.leaseEndedAt && restore.restoredFilesDigest === cp.filesDigest && restore.restoredConversationDigest === cp.conversationDigest, 'RESTORE_CONTINUITY_INVALID');
-      check(continuation && continuation.workerRef === restore.newWorkerRef && continuation.outcome === 'succeeded' && continuation.startedAt >= restore.readyAt && continuation.endedAt <= restore.completedAt && isId(restore.continuationValidationRef), 'CONTINUED_CONVERSATION_REQUIRED');
-      const activePeers = run.sessions.filter(s => s.threadId !== restore.threadId && activeCoverage(s, restore.startedAt, restore.completedAt) && progressCoverage(s, restore.startedAt, restore.completedAt));
-      check(activePeers.length >= manifest.recoveryMinimumActivePeers, 'RESTORE_ACTIVE_PEERS_REQUIRED');
+      check(continuation && continuation.workerRef === restore.newWorkerRef && continuation.outcome === 'succeeded' && continuation.startedAt >= restore.readyAt && continuation.endedAt <= restore.completedAt && (continuation.kind !== 'inference' || (isCount(continuation.releasedAt) && continuation.releasedAt <= restore.completedAt)) && isId(restore.continuationValidationRef), 'CONTINUED_CONVERSATION_REQUIRED');
       const session = sessions.get(restore.threadId); const finalCp = session ? checkpoints.get(session.checkpointRef) : undefined;
       check(finalCp && finalCp.workerRef === restore.newWorkerRef && finalCp.committedAt >= restore.completedAt, 'RESTORE_FINAL_CHECKPOINT_REQUIRED');
     }

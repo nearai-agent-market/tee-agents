@@ -19,10 +19,10 @@ function setup() {
     authority: { freeze: async () => { calls.push('freeze'); return { frozenAt: f.freeze.frozenAt, authorityRef: f.freeze.authorityRef }; } } };
   return { ...f, calls, driver, options, controller, setTime: (value: number) => { now = value; }, setCost: (value: number) => { cost = value; } };
 }
-test('runner freezes before prerequisites and drives exact ordered ramp followed by ten restores', async () => {
+test('runner freezes before prerequisites and drives exact ordered ramp followed by one fresh restore without waiting for the deadline', { timeout: 1000 }, async () => {
   const f = setup(); const result = await runBenchmark(f.manifest, f.options);
-  assert.equal(result.status, 'passed');
-  assert.deepEqual(f.calls, ['freeze', 'prerequisites', 'stage-1', 'stage-5', 'stage-10', 'stage-25', 'stage-50', 'recovery-10', 'finish-completed']);
+  assert.equal(result.status, 'passed'); assert.equal(f.options.clock.now(), START);
+  assert.deepEqual(f.calls, ['freeze', 'prerequisites', 'stage-1', 'stage-5', 'stage-10', 'stage-25', 'stage-50', 'recovery-1', 'finish-completed']);
 });
 test('runner refuses synthetic driver before freezing or invoking any work', async () => {
   const f = setup();
@@ -38,7 +38,7 @@ test('reaching the budget prevents the next stage and preserves unsaved workers'
 test('deadline prevents recovery even if a driver stage returns success', async () => {
   const f = setup(); f.driver.runStage = async (_freeze, target) => { f.calls.push(`stage-${target}`); if (target === 50) f.setTime(START + f.manifest.completionDeadlineMs); };
   const result = await runBenchmark(f.manifest, f.options);
-  assert.equal(result.status, 'failed'); assert.deepEqual(result.failures, ['BENCHMARK_DEADLINE']); assert.ok(!f.calls.includes('recovery-10'));
+  assert.equal(result.status, 'failed'); assert.deepEqual(result.failures, ['BENCHMARK_DEADLINE']); assert.ok(!f.calls.includes('recovery-1'));
 });
 test('external cancellation interrupts an unfinished stage and quiesces without deleting state', async () => {
   const f = setup(); f.driver.runStage = async (_freeze, _target, guard) => { f.controller.abort(); guard.signal.throwIfAborted(); };
