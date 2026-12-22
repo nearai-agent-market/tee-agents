@@ -553,6 +553,28 @@ export class ControlStore {
     const row = this.one('SELECT status FROM outbox WHERE id=? AND tenant=? AND thread=?', id, scope.tenantId, scope.threadId);
     invariant(row, 'NOT_FOUND', 'Outbox intent not found.', 404); return String(row.status);
   }
+  /** Operator-only metadata projection. Terminal observations never reopen mutation authority. */
+  observeEffects(scope: ThreadScope, assignmentId: string, generation: number) {
+    identifier(assignmentId);
+    invariant(Number.isSafeInteger(generation) && generation >= 0, 'INVALID_REQUEST', 'A current thread generation is required.', 400);
+    return this.tx(() => {
+      const thread = this.getThread(scope), binding = this.assignmentBinding(scope);
+      invariant(binding && binding.assignmentId === assignmentId && binding.deploymentId === thread.deploymentId && this.assignmentFor(scope) === assignmentId,
+        'ASSIGNMENT_MISMATCH', 'The exact approved assignment binding is required.', 409);
+      invariant(thread.generation === generation, 'EFFECTS_OBSERVATION_CHANGED', 'The observed thread generation changed.', 409);
+      const rows = this.db.prepare(`SELECT o.id,o.assignment,o.status,r.outcome FROM outbox o LEFT JOIN outbox_reconciliations r ON r.id=o.id
+        WHERE o.tenant=? AND o.thread=? ORDER BY o.id LIMIT 1001`).all(scope.tenantId, scope.threadId);
+      invariant(rows.length <= 1000, 'OPERATOR_EFFECTS_INCOMPLETE', 'The complete effects observation exceeds its fixed limit.', 409);
+      const effects = rows.map(row => {
+        invariant(row.assignment === assignmentId, 'ASSIGNMENT_MISMATCH', 'Stored effects differ from the approved assignment.', 409);
+        invariant(typeof row.status === 'string' && ['pending', 'sending', 'unknown', 'completed', 'cancelled'].includes(row.status), 'OPERATOR_METADATA', 'Stored effect status is invalid.');
+        invariant(row.outcome === null || (['completed', 'cancelled'].includes(String(row.outcome)) && row.outcome === row.status), 'OPERATOR_METADATA', 'Stored reconciliation metadata is invalid.');
+        return { id: identifier(row.id as string), status: row.status as 'pending' | 'sending' | 'unknown' | 'completed' | 'cancelled', cancellationProven: row.status === 'cancelled' && row.outcome === 'cancelled' };
+      });
+      // These fences are internal only; the handler explicitly selects public fields.
+      return { epoch: this.authority.epoch, tombstoned: this.authority.contains(scope), threadStatus: thread.status, binding, generation, effects };
+    });
+  }
   /** Trusted reconciler only: proof references a durable authoritative upstream observation. */
   reconcileOutbox(lease: Lease, id: string, proofRef: string, outcome: 'completed' | 'cancelled'): void {
     identifier(proofRef);

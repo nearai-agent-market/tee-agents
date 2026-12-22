@@ -134,9 +134,15 @@ test('operator routes are optional and require their distinct credential on the 
   for (const token of [undefined, tenantToken, foreignToken]) {
     assert.equal((await f.request('/v1/operator/pool/drain', { ...(token ? { token } : {}), worker: true })).status, 401);
     assert.equal((await f.request('/v1/operator/checkpoints/observe', { ...(token ? { token } : {}), worker: true, body: {} })).status, 401);
+    assert.equal((await f.request('/v1/operator/effects/observe', { ...(token ? { token } : {}), worker: true, body: {} })).status, 401);
   }
   assert.equal(f.events.includes('operator-drain'), false);
   assert.equal((await f.request('/v1/operator/checkpoints/observe', { token: operatorToken, body: {} })).body.error.code, 'INVALID_REQUEST');
+  assert.equal((await f.request('/v1/operator/effects/observe', { token: operatorToken, body: {} })).body.error.code, 'INVALID_REQUEST');
+  const observedScope = f.store.createThread('tenant', f.scope.deploymentId);
+  f.store.bindApprovedAssignment(observedScope, observedScope.deploymentId, { ...f.built.version, tenantId: 'tenant', assignmentId: 'observed-assignment', approvalId: 'observed-approval', approvalDigest: 'sha256:' + '11'.repeat(32), expiresAt: Date.now() + 60_000 });
+  const observation = await f.request('/v1/operator/effects/observe', { token: operatorToken, body: { tenantId: 'tenant', threadId: observedScope.threadId, assignmentId: 'observed-assignment', generation: 0 } });
+  assert.equal(observation.status, 200); assert.equal(observation.body.schema, 'tee-agents/operator-effects@1'); assert.equal(observation.body.complete, true); assert.deepEqual(observation.body.effects, []);
   const drained = await f.request('/v1/operator/pool/drain', { token: operatorToken });
   assert.equal(drained.status, 202); assert.equal(drained.body.operationSettled, true);
   assert.equal(f.events.filter(value => value === 'operator-drain').length, 1); assert.equal((await f.store.pool.snapshot()).mode, 'draining');
