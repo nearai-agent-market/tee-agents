@@ -64,6 +64,16 @@ node tests/browser/browser.integration.ts \
   "$(docker image inspect --format '{{.Id}}' tee-agents-runtime:local)"
 ```
 
+## Actual local S3 backup integration
+
+With Docker available, pull the exact official SeaweedFS image referenced by `BACKUP_STORE_IMAGE` in `src/backup/deployment.ts`, then run:
+
+```bash
+node tests/backup/deployment.integration.ts
+```
+
+This exercises actual SeaweedFS and restic through a locally verified HTTPS fixture: encrypted capture, primary-loss restore, paginated version/delete-marker purge, and unfinished multipart cleanup. It generates isolated test credentials and removes its owned container/data. It makes no cloud call and cannot establish Phala storage or provider disaster recovery. See [temporary backup deployment](deploy/backup/README.md).
+
 ## Live acceptance
 
 Live acceptance is a short functional check of 50 genuinely concurrent sessions and one fresh-worker recovery preserving conversation and files; it requires no endurance run. Live cloud execution is separate and must use the reviewed deployment, explicit budget/quota and trusted observer. Record genuine verified receipts; do not mark a synthetic run as production-ready. Follow [production readiness](docs/operations/production-readiness.md). Never publish prompts, source, reports, access tokens or raw confidential state in acceptance artifacts.

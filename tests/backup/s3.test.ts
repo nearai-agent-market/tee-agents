@@ -278,3 +278,35 @@ test('restic passes its bounded terminal guard to S3 and keeps credentials out o
   } });
   await backups.removeThread(scope, outer); assert.equal(commands, 1); assert.equal(purge, 1); f.done();
 });
+
+
+test('documented delete-marker acknowledgments require the exact previously listed marker version', async () => {
+  const entry = { Key: `${prefix}config`, VersionId: 'marker-version' };
+  for (const response of [
+    { Key: entry.Key, DeleteMarker: true, DeleteMarkerVersionId: entry.VersionId },
+    { ...entry, DeleteMarker: true, DeleteMarkerVersionId: entry.VersionId },
+  ]) {
+    const f = fixture([
+      { command: 'ListMultipartUploadsCommand', output: list('uploads') },
+      { command: 'ListObjectsV2Command', output: list('objects') },
+      { command: 'ListObjectVersionsCommand', output: list('versions', { DeleteMarkers: [entry] }) },
+      { command: 'DeleteObjectsCommand', output: { ...metadata(), Deleted: [response] } }, ...emptyScan(),
+    ]);
+    await f.repository.purgeAndConfirm(scope, guard()); f.done();
+  }
+  for (const [marker, response] of [
+    [true, { ...entry, DeleteMarker: true, DeleteMarkerVersionId: 'another-version' }],
+    [true, { Key: entry.Key, DeleteMarkerVersionId: entry.VersionId }],
+    [true, { Key: entry.Key, DeleteMarker: false, DeleteMarkerVersionId: entry.VersionId }],
+    [true, { Key: entry.Key, DeleteMarker: true, DeleteMarkerVersionId: '' }],
+    [false, { Key: entry.Key, DeleteMarker: true, DeleteMarkerVersionId: entry.VersionId }],
+  ] as const) {
+    const f = fixture([
+      { command: 'ListMultipartUploadsCommand', output: list('uploads') },
+      { command: 'ListObjectsV2Command', output: list('objects') },
+      { command: 'ListObjectVersionsCommand', output: list('versions', { [marker ? 'DeleteMarkers' : 'Versions']: [entry] }) },
+      { command: 'DeleteObjectsCommand', output: { ...metadata(), Deleted: [response] } },
+    ]);
+    await assert.rejects(f.repository.purgeAndConfirm(scope, guard()), { code: 'BACKUP_DELETE_PENDING' }); f.done();
+  }
+});

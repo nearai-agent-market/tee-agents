@@ -136,6 +136,8 @@ export interface PhalaTemplate {
   diskSizeGb: number;
   kms: 'phala';
   region?: string;
+  /** Optional physical node name, fixed for the lifetime of a provisioning request. */
+  node?: string;
   /** Immutable measured supervisor environment allowlist; values arrive after commit. */
   environmentKeys?: readonly string[];
   /** Complete reviewed vendor app manifest. Its stable name is independent of each management worker name. */
@@ -145,7 +147,8 @@ function validateTemplate(template: PhalaTemplate): PhalaTemplate {
   invariant(/^[a-z][a-z0-9-]{0,20}$/.test(template.namePrefix), 'PHALA_TEMPLATE_INVALID', 'Invalid worker name prefix.');
   invariant(/^tdx\.[a-z]+$/.test(template.instanceType) && /^dstack-[0-9][a-z0-9.-]*$/.test(template.osImage), 'PHALA_TEMPLATE_INVALID', 'An explicit TDX instance and versioned OS image are required.');
   invariant(Number.isSafeInteger(template.diskSizeGb) && template.diskSizeGb >= 20 && template.kms === 'phala', 'PHALA_TEMPLATE_INVALID', 'Invalid disk or KMS configuration.');
-  invariant(!template.dockerCompose.includes('${'), 'PHALA_TEMPLATE_INVALID', 'Render every Compose placeholder before provisioning.');
+  invariant(template.node === undefined || (typeof template.node === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(template.node)), 'PHALA_TEMPLATE_INVALID', 'The optional physical node must be a bounded literal name.');
+  invariant(!template.dockerCompose.replaceAll('$$', '').includes('${'), 'PHALA_TEMPLATE_INVALID', 'Render every Compose placeholder before provisioning.');
   const environmentKeys = template.environmentKeys ?? [];
   invariant(Array.isArray(environmentKeys) && environmentKeys.length <= 64 && environmentKeys.every(key => typeof key === 'string' && /^[A-Z][A-Z0-9_]{0,127}$/.test(key)) && new Set(environmentKeys).size === environmentKeys.length, 'PHALA_TEMPLATE_INVALID', 'Environment allowlist requires unique bounded literal supervisor keys.');
   const compose = object(parseYaml(template.dockerCompose));
@@ -225,7 +228,7 @@ export class PhalaWorkerProvider implements WorkerProvider {
         const composeFile = t.appCompose === undefined
           ? { docker_compose_file: t.dockerCompose, kms_enabled: true, gateway_enabled: true, public_logs: false, public_sysinfo: false, public_tcbinfo: false, no_instance_id: false, allowed_envs: [...t.environmentKeys!] }
           : structuredClone(t.appCompose) as NonNullable<ProvisionCvmRequest['compose_file']>;
-        const prepared = await cloudOperation(controller.signal, () => this.#api.prepare({ name, instance_type: t.instanceType, image: t.osImage, disk_size: t.diskSizeGb, kms: t.kms, listed: false, ssh_key_ids: [], guest_agent_gateway_access: 'closed', env_keys: [...t.environmentKeys!], ...(t.region === undefined ? {} : { region: t.region }), compose_file: composeFile }, controller.signal));
+        const prepared = await cloudOperation(controller.signal, () => this.#api.prepare({ name, instance_type: t.instanceType, image: t.osImage, disk_size: t.diskSizeGb, kms: t.kms, listed: false, ssh_key_ids: [], guest_agent_gateway_access: 'closed', env_keys: [...t.environmentKeys!], ...(t.region === undefined ? {} : { region: t.region }), ...(t.node === undefined ? {} : { node: t.node }), compose_file: composeFile }, controller.signal));
         invariant(prepared.composeHash === t.approvedComposeHash && prepared.osImageHash === t.approvedOsImageHash, 'UNAPPROVED_RELEASE', 'Prepared cloud measurements differ from the approved release.');
         record = { ...record, phase: 'prepared', prepared };
         await this.#journal.put(record);

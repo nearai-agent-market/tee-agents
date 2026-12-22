@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { getComposeHash, type AppCompose } from '@phala/cloud';
 import { createPhalaApi, FileProvisionJournal, PhalaWorkerProvider, type PhalaApi, type PhalaTemplate, type CloudWorker, type ProvisionJournal } from '../../src/providers/phala.ts';
 import { createWorkerManifest, renderWorkerCompose, WORKER_ENVIRONMENT_KEYS } from '../../src/services/deployment.ts';
+import { renderBackupStoreCompose } from '../../src/backup/deployment.ts';
 
 const workerId = '550e8400e29b41d4a716446655440000';
 const dashedWorkerId = '550E8400-E29B-41D4-A716-446655440000';
@@ -63,6 +64,65 @@ test('provisioning rejects duplicate, interpolated, malformed and unbounded envi
       assert.throws(() => new PhalaWorkerProvider({ api: f.api, journal: f.journal, template: { ...template, environmentKeys } }), { code: 'PHALA_TEMPLATE_INVALID' });
     }
     assert.equal(f.calls.prepared, 0); assert.equal(f.calls.committed, 0);
+  } finally { await f.close(); }
+});
+
+test('optional physical placement is forwarded exactly and omitted when unspecified', async () => {
+  const f = await fixture();
+  try {
+    const observed: { present: boolean; node: string | undefined }[] = [];
+    const prepare = f.api.prepare;
+    f.api.prepare = async (input, signal) => {
+      observed.push({ present: Object.hasOwn(input, 'node'), node: input.node });
+      return prepare(input, signal);
+    };
+    await f.provider.provision('without-node');
+    const configured = { ...template, node: 'prod9' };
+    const pinned = new PhalaWorkerProvider({ api: f.api, journal: f.journal, template: configured });
+    configured.node = 'caller-mutated-node';
+    await pinned.provision('with-node');
+    const restarted = new PhalaWorkerProvider({ api: f.api, journal: f.journal, template: { ...template, node: 'prod9' } });
+    await restarted.provision('with-node');
+    assert.deepEqual(observed, [{ present: false, node: undefined }, { present: true, node: 'prod9' }]);
+    assert.equal(f.calls.committed, 2);
+  } finally { await f.close(); }
+});
+
+test('changing, adding or removing placement cannot reuse a durable provisioning request', async () => {
+  const f = await fixture();
+  try {
+    await f.provider.provision('unplaced');
+    const pinned = new PhalaWorkerProvider({ api: f.api, journal: f.journal, template: { ...template, node: 'prod9' } });
+    await pinned.provision('pinned');
+    const changed = new PhalaWorkerProvider({ api: f.api, journal: f.journal, template: { ...template, node: 'prod10' } });
+    await assert.rejects(pinned.provision('unplaced'), { code: 'PROVISION_CONFLICT' });
+    await assert.rejects(f.provider.provision('pinned'), { code: 'PROVISION_CONFLICT' });
+    await assert.rejects(changed.provision('pinned'), { code: 'PROVISION_CONFLICT' });
+    assert.equal(f.calls.prepared, 2); assert.equal(f.calls.committed, 2);
+  } finally { await f.close(); }
+});
+
+test('invalid optional node names are rejected before any provider I/O', async () => {
+  const f = await fixture();
+  try {
+    for (const node of ['', ' prod9', 'prod9 ', 'prod9\n', 'prod/9', '${NODE}', 'a'.repeat(129), null, 9]) {
+      assert.throws(() => new PhalaWorkerProvider({ api: f.api, journal: f.journal, template: { ...template, node } as PhalaTemplate }), { code: 'PHALA_TEMPLATE_INVALID' });
+    }
+    assert.equal(f.calls.names.length, 0); assert.equal(f.calls.prepared, 0); assert.equal(f.calls.committed, 0);
+  } finally { await f.close(); }
+});
+
+test('literal Compose dollar escapes pass while unescaped or odd-dollar interpolation fails before I/O', async () => {
+  const f = await fixture();
+  try {
+    for (const command of ['$${#value}', '$$$${VALUE}', '$$literal']) {
+      assert.doesNotThrow(() => new PhalaWorkerProvider({ api: f.api, journal: f.journal, template: { ...template, dockerCompose: template.dockerCompose + `    command: '${command}'\n` } }));
+    }
+    for (const command of ['${VALUE}', '$$${VALUE}', '$$$$${VALUE}', '$${ESCAPED} ${UNESCAPED}']) {
+      assert.throws(() => new PhalaWorkerProvider({ api: f.api, journal: f.journal, template: { ...template, dockerCompose: template.dockerCompose + `    command: '${command}'\n` } }), { code: 'PHALA_TEMPLATE_INVALID' });
+    }
+    assert.doesNotThrow(() => new PhalaWorkerProvider({ api: f.api, journal: f.journal, template: { ...template, dockerCompose: renderBackupStoreCompose().dockerCompose } }));
+    assert.equal(f.calls.names.length, 0); assert.equal(f.calls.prepared, 0); assert.equal(f.calls.committed, 0);
   } finally { await f.close(); }
 });
 
@@ -126,7 +186,8 @@ test('pinned SDK normal compose_file preserves the reviewed manifest hash withou
   let calls = 0;
   t.mock.method(globalThis, 'fetch', async (_input: string | URL | Request, init?: RequestInit) => {
     calls++;
-    const body = JSON.parse(String(init?.body)) as { compose_file: AppCompose; compose_file_raw?: string };
+    const body = JSON.parse(String(init?.body)) as { compose_file: AppCompose; compose_file_raw?: string; node?: string };
+    assert.equal(body.node, 'prod9');
     assert.equal(body.compose_file_raw, undefined); assert.equal(body.compose_file.name, 'tee-agents-worker-v1');
     assert.deepEqual(body.compose_file.port_policy, { restrict_mode: true, ports: [{ port: 8443, pp: false }] });
     assert.equal(body.compose_file.tproxy_enabled, undefined); // SDK's documented gateway alias normalization.
@@ -134,7 +195,7 @@ test('pinned SDK normal compose_file preserves the reviewed manifest hash withou
     return Response.json({ app_id: 'aa'.repeat(20), compose_hash: approved.composeHash, os_image_hash: template.approvedOsImageHash, token: 'test-only-token' });
   });
   const sdk = createPhalaApi({ apiKey: 'test-only-key', workspace: 'test-workspace' });
-  const response = await sdk.prepare({ name: 'management-worker-name', image: template.osImage, compose_file: approved.manifest as never, env_keys: [...WORKER_ENVIRONMENT_KEYS] }, AbortSignal.timeout(1000));
+  const response = await sdk.prepare({ name: 'management-worker-name', node: 'prod9', image: template.osImage, compose_file: approved.manifest as never, env_keys: [...WORKER_ENVIRONMENT_KEYS] }, AbortSignal.timeout(1000));
   assert.equal(response.composeHash, approved.composeHash); assert.equal(calls, 1);
 });
 

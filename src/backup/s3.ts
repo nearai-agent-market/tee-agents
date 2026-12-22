@@ -161,6 +161,7 @@ export class S3BackupRepository implements BackupRepository {
         check(Array.isArray(value) && value.length <= this.pageSize && value.every(object)); return value;
       };
 
+      const deleteMarkers = new Set<string>();
       const list = async (kind: Listing, confirmEmpty = false): Promise<Entry[]> => {
         const entries: Entry[] = [], identities = new Set<string>(), cursors = new Set<string>();
         let cursor: Row = {};
@@ -181,6 +182,7 @@ export class S3BackupRepository implements BackupRepository {
             if (kind === 'versions') { check(bounded(row.VersionId, 4096)); entry.VersionId = row.VersionId; }
             if (kind === 'uploads') { check(bounded(row.UploadId, 4096)); entry.UploadId = row.UploadId; }
             const id = identity(entry); check(!identities.has(id) && entries.length < this.maxEntries);
+            if (kind === 'versions' && (output.DeleteMarkers as Row[] | undefined)?.includes(row)) deleteMarkers.add(id);
             identities.add(id); entries.push(entry);
           }
           if (confirmEmpty) check(entries.length === 0 && output.IsTruncated === false);
@@ -216,7 +218,19 @@ export class S3BackupRepository implements BackupRepository {
           check(deleted.length === batch.length);
           for (const row of deleted) {
             check(validKey(row.Key) && (row.VersionId === undefined || bounded(row.VersionId, 4096)));
-            const id = identity({ Key: row.Key, ...(row.VersionId === undefined ? {} : { VersionId: row.VersionId }) });
+            check(row.DeleteMarker === undefined || typeof row.DeleteMarker === 'boolean');
+            // AWS permits DeleteMarkerVersionId to identify an explicitly deleted
+            // marker; VersionId itself is optional. Only accept that spelling for
+            // a marker already observed in our complete immutable listing.
+            let versionId = row.VersionId;
+            if (row.DeleteMarkerVersionId !== undefined) {
+              check(row.DeleteMarker === true && bounded(row.DeleteMarkerVersionId, 4096)
+                && (versionId === undefined || versionId === row.DeleteMarkerVersionId));
+              versionId = row.DeleteMarkerVersionId;
+            }
+            check(bounded(versionId, 4096));
+            const id = identity({ Key: row.Key, VersionId: versionId });
+            if (row.DeleteMarker === true) check(deleteMarkers.has(id));
             check(expected.delete(id));
           }
           check(expected.size === 0);
