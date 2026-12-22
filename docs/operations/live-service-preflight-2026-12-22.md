@@ -28,8 +28,35 @@ restic backup/restore. Its cloud provider, attestation and inference were
 synthetic. Commit `f96bbd6` passed 745 tests with zero skips, type checking, build
 and publication scanning. Updated control and worker supervisor images have
 been built, audited against that commit and published to a temporary registry
-with anonymously verified immutable digests; they have not been deployed.
+with anonymously verified immutable digests. A subsequent deployment of those
+images failed before service readiness, as described below.
 The untrusted runtime image was not rebuilt.
+
+At 23:46 UTC, the subsequent fresh controller test ended at its 17-minute
+startup cutoff. The CVM had booted successfully, but a bounded authenticated
+container-status read identified the exact approved control image restarting
+with exit code 1; the verifier container was running. No raw container logs,
+commands or environment were retrieved. The test did not reach verified health,
+publish a source package, create a thread or submit an agent turn. Its startup
+cause remains unproven. A separate local authenticated MCP discovery using the
+same configured Market credential passed all nine required worker schemas;
+this does not establish connectivity from the cloud guest.
+
+The dependent fresh backup had passed its S3 probe. After the controller failed,
+its local driver was stopped cooperatively; the dependency guard prevented
+backup deletion. At 23:57 UTC, a separate guarded retention operation confirmed
+both new CVMs stopped with unchanged 20 GB disks. It submitted one graceful
+shutdown per target, confirmed the controller stopped before stopping its backup,
+and retained both disks. The exact paired cleanup timers and services were
+suspended after both local drivers ended and an immutable preservation plan
+was recorded. The four previously stopped resources were untouched. Six CVMs
+now remain stopped with 120 GB retained. Child absence is not inferred from
+missing local test artifacts, and the parent has not been marked cleaned.
+
+Later local changes in `5e2b6c2` and `9c6a4bd` preserve unresolved Market effects
+before deletion and expose bounded, assignment-scoped effect status to the
+trusted operator. All 768 tests passed with zero skips, along with type checking,
+build and publication scanning. These changes are not in the deployed images.
 
 ## Control service on Phala
 
