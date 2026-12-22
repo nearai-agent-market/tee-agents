@@ -84,6 +84,8 @@ The pool deletes only `destroy_pending` workers with a current committed-checkpo
 
 Lease expiry also does not authorize continuing from an absent or older checkpoint when the thread has unsaved state. Fresh allocation fails with `CHECKPOINT_RECOVERY_REQUIRED` while `needsCheckpoint` is set; the quarantined worker and interrupted message remain preserved for a separately implemented recovery path. Clean expired sessions may allocate a fresh worker using their committed checkpoint, without replaying completed messages.
 
+The service refreshes account inventory at most once every 15 seconds after a successful scan, independently of its one-second session scheduler. Failed scans invalidate coverage and wait 60, 120, 240, then at most 300 seconds before retrying. Draining stops account-wide scans while allowing exact, already-authorized cleanup to progress. Lease fencing runs before management I/O. These intervals do not extend `inventoryMaxAgeMs`: stale or incomplete coverage still blocks all new reservations and provisioning, and a slow scan retains its original start timestamp.
+
 Alert on unknown coverage, stuck provisioning, quarantine growth, exhausted retries, pending deletion, ready reserve depletion, and unexpected provider identity reuse. Tick results expose live/ready/pending/quarantined counts, capacity status, and bounded non-sensitive operation codes. Keep per-session source, prompts, credentials, and verifier evidence blobs out of these operational events.
 
 ## Verification

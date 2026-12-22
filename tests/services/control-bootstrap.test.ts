@@ -212,3 +212,29 @@ test('scheduler coalesces inventory work and shutdown is idempotent without dest
   assert.equal(f.store.getThread(f.scope).needsCheckpoint, true); assert.equal(f.store.workerStatus('cvm-test'), 'leased');
   await f.control.tick(); assert.equal(f.events.filter(value => value === 'inventory').length, 1);
 });
+
+test('scheduler does not repeat healthy account scans on each tick or scan while draining', async t => {
+  const f = await fixture(t);
+  await f.control.tick(); for (let i = 0; i < 10; i++) await f.control.tick();
+  assert.equal(f.events.filter(value => value === 'inventory').length, 1);
+  assert.equal(f.events.filter(value => value === 'pool').length, 11);
+  await f.store.pool.setMode('draining'); for (let i = 0; i < 10; i++) await f.control.tick();
+  assert.equal(f.events.filter(value => value === 'inventory').length, 1);
+  assert.equal(f.events.filter(value => value === 'pool').length, 21);
+});
+
+test('inventory outage closes coverage without blocking lease fencing and authorized pool maintenance', async t => {
+  const failure = new Error('synthetic management outage');
+  const f = await fixture(t, { beforeInventory: async () => { throw failure; } });
+  f.store.acceptMessage(f.scope, 'uncertain-turn', f.built.version.packageDigest, 'synthetic-input'); f.store.nextMessage(f.lease);
+  f.store.renew(f.lease, 1); await new Promise(resolve => setTimeout(resolve, 10));
+  await f.control.tick();
+  assert.equal(f.store.getThread(f.scope).status, 'interrupted'); assert.equal(f.store.getThread(f.scope).needsCheckpoint, true);
+  assert.equal(f.store.workerStatus('cvm-test'), 'quarantined'); assert.deepEqual(f.destroyed, []);
+  assert.equal((await f.store.pool.snapshot()).coverage.complete, false);
+  assert.deepEqual(f.events, ['inventory', 'pool']); assert.deepEqual(f.errors, [failure]);
+  for (let i = 0; i < 10; i++) await f.control.tick();
+  assert.equal(f.events.filter(value => value === 'inventory').length, 1);
+  assert.equal(f.events.filter(value => value === 'pool').length, 11);
+  assert.equal(f.errors.length, 1);
+});

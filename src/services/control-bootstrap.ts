@@ -25,6 +25,7 @@ import { validateControlBootstrapReceipt, type ControlBootstrapReceipt } from '.
 import { createOperatorHandler, OperatorPoolService, type OperatorAuthenticator } from '../control/operator.ts';
 import { createOperatorCheckpointHandler } from '../control/operator-checkpoints.ts';
 import type { PhalaTemplate, ProvisionJournal } from '../providers/phala.ts';
+import { ControlInventoryRefresh } from './control-inventory.ts';
 
 export interface ControlBootstrapOptions {
   store: ControlStore;
@@ -151,15 +152,25 @@ export function createControlBootstrap(options: ControlBootstrapOptions, atteste
     if (closing || pending.has(key)) return;
     const task = operation().catch(options.onError).finally(() => pending.delete(key)); pending.set(key, task);
   };
+  const inventory = new ControlInventoryRefresh({ refresh: options.refreshInventory, onError: options.onError,
+    invalidate: async () => {
+      const snapshot = await store.pool.snapshot();
+      store.pool.observeAccount([], false, Math.max(Date.now(), snapshot.coverage.observedAt));
+    },
+  });
   let tickRunning: Promise<void> | undefined;
   const tick = (): Promise<void> => {
     if (closing) return Promise.resolve();
     tickRunning ??= (async () => {
-      await options.refreshInventory(); if (closing) return;
-      await options.pool.tick(); if (closing) return;
+      // Local fencing must keep working when management listing is slow or rate-limited.
       store.expireLeases();
       for (const scope of store.pendingScopes()) schedule(scope, () => runner.dispatch(scope));
       for (const scope of store.idleCandidates(idleTimeout)) schedule(scope, () => runner.suspend(scope));
+      const snapshot = await store.pool.snapshot(); if (closing) return;
+      await inventory.tick(snapshot.mode); if (closing) return;
+      // Pool provisioning still requires fresh complete coverage. Independently authorized
+      // cleanup can progress after an inventory failure or while the pool is draining.
+      await options.pool.tick();
     })().finally(() => { tickRunning = undefined; }); return tickRunning;
   };
   const server = createControlService({ identity: options.identity, certificatePath: options.certificatePath, dstackEndpoint: options.dstackEndpoint, verifyBackup,
