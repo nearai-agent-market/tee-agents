@@ -29,6 +29,8 @@ export interface ReadyEvidenceRecord {
   stateFormat: 1;
   checkedAt: number;
   validUntil: number;
+  bootstrapId?: string;
+  environmentDigest?: string;
 }
 export interface ReadinessOptions {
   verifierOrigin: string;
@@ -51,6 +53,8 @@ export class ReadinessProof {
     signal.throwIfAborted();
     invariant(discovery.status === 'running', 'WORKER_BOOTING', 'The worker has not finished booting.', 503);
     identifier(discovery.workerId);
+    invariant((discovery.bootstrapId === undefined) === (discovery.environmentDigest === undefined), 'BOOTSTRAP_EXPECTATION_REQUIRED', 'Bootstrap nonce and configuration digest must be provided together.');
+    if (discovery.bootstrapId !== undefined) { identifier(discovery.bootstrapId); hex(discovery.environmentDigest, 32); }
     const appId = hex(discovery.appId, 20);
     const instanceId = hex(discovery.instanceId, 20);
     const destination = await connectVerifiedDestination({
@@ -62,12 +66,17 @@ export class ReadinessProof {
       identityLifetimeMs: options.readyLifetimeMs ?? 120_000,
       requestTimeoutMs: options.healthTimeoutMs ?? 5_000,
       maxResponseBytes: 16 * 1024,
+      signal,
     });
     try {
       signal.throwIfAborted();
       const response = await destination.request('/v1/health', { signal });
       invariant(response.status === 200, 'WORKER_NOT_HEALTHY', 'The worker did not report healthy.', 503);
       const health = object(await response.json());
+      if (discovery.bootstrapId !== undefined || health.bootstrapId !== undefined || health.environmentDigest !== undefined) {
+        invariant(discovery.bootstrapId !== undefined && discovery.environmentDigest !== undefined, 'BOOTSTRAP_EXPECTATION_REQUIRED', 'Sealed worker health requires independently enrolled configuration expectations.');
+        invariant(health.bootstrapId === discovery.bootstrapId && health.environmentDigest === discovery.environmentDigest, 'HEALTH_BOOTSTRAP_MISMATCH', 'Worker health differs from the enrolled bootstrap configuration.');
+      }
       invariant(health.schema === 'tee-agents/worker-health@1' && health.workerId === discovery.workerId && health.instanceId === instanceId, 'HEALTH_IDENTITY_MISMATCH', 'Worker health belongs to another identity.');
       invariant(health.runtimeVersion === release.runtimeVersion && health.imageDigest === release.imageDigest && health.stateFormat === release.stateFormat, 'HEALTH_RELEASE_MISMATCH', 'Worker health does not match the reviewed runtime release.');
       invariant(health.everAssigned === false && health.threadId === null, 'WORKER_USED', 'A previously assigned worker cannot rejoin the warm pool.');
@@ -75,7 +84,7 @@ export class ReadinessProof {
       signal.throwIfAborted();
       const checkedAt = Date.now();
       invariant(destination.validUntil > checkedAt, 'READINESS_EXPIRED', 'Readiness proof expired during the health check.', 503);
-      return new ReadinessProof(proofToken, { id: randomUUID(), workerId: discovery.workerId, releaseId: release.id, origin: destination.origin, identity: destination.identity, spkiSha256: destination.spkiSha256, runtimeVersion: release.runtimeVersion, imageDigest: release.imageDigest, stateFormat: 1, checkedAt, validUntil: destination.validUntil });
+      return new ReadinessProof(proofToken, { id: randomUUID(), workerId: discovery.workerId, releaseId: release.id, origin: destination.origin, identity: destination.identity, spkiSha256: destination.spkiSha256, runtimeVersion: release.runtimeVersion, imageDigest: release.imageDigest, stateFormat: 1, checkedAt, validUntil: destination.validUntil, ...(discovery.bootstrapId === undefined ? {} : { bootstrapId: discovery.bootstrapId, environmentDigest: discovery.environmentDigest! }) });
     } finally { destination.close(); }
   }
 }

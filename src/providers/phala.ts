@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, rename } from 'node:fs/promises';
 import { join } from 'node:path';
-import { provisionCvm, commitCvmProvision, deleteCvm, getCvmInfo, type ProvisionCvmRequest, type CommitCvmProvisionRequest } from '@phala/cloud';
+import { provisionCvm, commitCvmProvision, deleteCvm, getCvmInfo, getComposeHash, type AppCompose, type ProvisionCvmRequest, type CommitCvmProvisionRequest } from '@phala/cloud';
 import { parse as parseYaml } from 'yaml';
 import type { WorkerProvider } from '../core/contracts.ts';
 import { invariant, PlatformError } from '../core/errors.ts';
@@ -136,12 +136,18 @@ export interface PhalaTemplate {
   diskSizeGb: number;
   kms: 'phala';
   region?: string;
+  /** Immutable measured supervisor environment allowlist; values arrive after commit. */
+  environmentKeys?: readonly string[];
+  /** Complete reviewed vendor app manifest. Its stable name is independent of each management worker name. */
+  appCompose?: AppCompose;
 }
 function validateTemplate(template: PhalaTemplate): PhalaTemplate {
   invariant(/^[a-z][a-z0-9-]{0,20}$/.test(template.namePrefix), 'PHALA_TEMPLATE_INVALID', 'Invalid worker name prefix.');
   invariant(/^tdx\.[a-z]+$/.test(template.instanceType) && /^dstack-[0-9][a-z0-9.-]*$/.test(template.osImage), 'PHALA_TEMPLATE_INVALID', 'An explicit TDX instance and versioned OS image are required.');
   invariant(Number.isSafeInteger(template.diskSizeGb) && template.diskSizeGb >= 20 && template.kms === 'phala', 'PHALA_TEMPLATE_INVALID', 'Invalid disk or KMS configuration.');
   invariant(!template.dockerCompose.includes('${'), 'PHALA_TEMPLATE_INVALID', 'Render every Compose placeholder before provisioning.');
+  const environmentKeys = template.environmentKeys ?? [];
+  invariant(Array.isArray(environmentKeys) && environmentKeys.length <= 64 && environmentKeys.every(key => typeof key === 'string' && /^[A-Z][A-Z0-9_]{0,127}$/.test(key)) && new Set(environmentKeys).size === environmentKeys.length, 'PHALA_TEMPLATE_INVALID', 'Environment allowlist requires unique bounded literal supervisor keys.');
   const compose = object(parseYaml(template.dockerCompose));
   const services = object(compose.services);
   invariant(Object.keys(services).length > 0, 'PHALA_TEMPLATE_INVALID', 'A worker Compose definition is required.');
@@ -149,7 +155,17 @@ function validateTemplate(template: PhalaTemplate): PhalaTemplate {
     const definition = object(service);
     invariant(typeof definition.image === 'string' && /^[^\s]+@sha256:[a-f0-9]{64}$/.test(definition.image) && !('build' in definition), 'PHALA_TEMPLATE_INVALID', 'Every service image must be pinned by digest.');
   }
-  return Object.freeze({ ...template, approvedComposeHash: hex(template.approvedComposeHash, 32), approvedOsImageHash: hex(template.approvedOsImageHash, 32) });
+  const approvedComposeHash = hex(template.approvedComposeHash, 32), approvedOsImageHash = hex(template.approvedOsImageHash, 32);
+  let appCompose: AppCompose | undefined;
+  if (template.appCompose !== undefined) {
+    appCompose = structuredClone(template.appCompose);
+    const manifest = object(appCompose);
+    invariant(Buffer.byteLength(JSON.stringify(manifest)) <= 2 * 1024 * 1024 && typeof manifest.name === 'string' && /^[a-z][a-z0-9-]{4,62}$/.test(manifest.name), 'PHALA_TEMPLATE_INVALID', 'The complete app manifest requires a bounded explicit stable name.');
+    invariant(manifest.runner === 'docker-compose' && manifest.docker_compose_file === template.dockerCompose && manifest.kms_enabled === true && manifest.gateway_enabled === true && manifest.public_logs === false && manifest.public_sysinfo === false && manifest.public_tcbinfo === false && manifest.no_instance_id === false && manifest.local_key_provider_enabled === false && (manifest.key_provider === undefined || manifest.key_provider === 'kms') && manifest.tproxy_enabled !== false, 'PHALA_TEMPLATE_INVALID', 'The app manifest must preserve the approved worker topology, private metadata and KMS identity.');
+    invariant(Array.isArray(manifest.allowed_envs) && JSON.stringify([...manifest.allowed_envs].sort()) === JSON.stringify([...environmentKeys].sort()), 'PHALA_TEMPLATE_INVALID', 'The app manifest environment allowlist differs from the immutable template.');
+    invariant(getComposeHash(appCompose, template.osImage.slice('dstack-'.length)) === approvedComposeHash, 'UNAPPROVED_RELEASE', 'The complete app manifest does not hash to the approved release.');
+  }
+  return Object.freeze({ ...template, ...(appCompose === undefined ? {} : { appCompose }), environmentKeys: Object.freeze([...environmentKeys].sort()), approvedComposeHash, approvedOsImageHash });
 }
 
 /** Provisioning is not readiness. The caller must attest the endpoint before registering ready. */
@@ -206,7 +222,10 @@ export class PhalaWorkerProvider implements WorkerProvider {
       }
       if (record.phase === 'preparing') {
         const t = this.#template;
-        const prepared = await cloudOperation(controller.signal, () => this.#api.prepare({ name, instance_type: t.instanceType, image: t.osImage, disk_size: t.diskSizeGb, kms: t.kms, listed: false, ssh_key_ids: [], guest_agent_gateway_access: 'closed', env_keys: [], ...(t.region === undefined ? {} : { region: t.region }), compose_file: { docker_compose_file: t.dockerCompose, kms_enabled: true, gateway_enabled: true, public_logs: false, public_sysinfo: false, public_tcbinfo: false, no_instance_id: false, allowed_envs: [] } }, controller.signal));
+        const composeFile = t.appCompose === undefined
+          ? { docker_compose_file: t.dockerCompose, kms_enabled: true, gateway_enabled: true, public_logs: false, public_sysinfo: false, public_tcbinfo: false, no_instance_id: false, allowed_envs: [...t.environmentKeys!] }
+          : structuredClone(t.appCompose) as NonNullable<ProvisionCvmRequest['compose_file']>;
+        const prepared = await cloudOperation(controller.signal, () => this.#api.prepare({ name, instance_type: t.instanceType, image: t.osImage, disk_size: t.diskSizeGb, kms: t.kms, listed: false, ssh_key_ids: [], guest_agent_gateway_access: 'closed', env_keys: [...t.environmentKeys!], ...(t.region === undefined ? {} : { region: t.region }), compose_file: composeFile }, controller.signal));
         invariant(prepared.composeHash === t.approvedComposeHash && prepared.osImageHash === t.approvedOsImageHash, 'UNAPPROVED_RELEASE', 'Prepared cloud measurements differ from the approved release.');
         record = { ...record, phase: 'prepared', prepared };
         await this.#journal.put(record);
@@ -216,7 +235,7 @@ export class PhalaWorkerProvider implements WorkerProvider {
       const prepared = record.prepared;
       record = { ...record, phase: 'committing' };
       await this.#journal.put(record);
-      const worker = await cloudOperation(controller.signal, () => this.#api.commit({ app_id: prepared.appId, compose_hash: prepared.composeHash, token: prepared.token, env_keys: [] }, controller.signal));
+      const worker = await cloudOperation(controller.signal, () => this.#api.commit({ app_id: prepared.appId, compose_hash: prepared.composeHash, token: prepared.token, env_keys: [...this.#template.environmentKeys!] }, controller.signal));
       invariant(worker.name === name && worker.appId === record.prepared!.appId, 'PHALA_RESPONSE_INVALID', 'Committed worker identity differs from the prepared worker.');
       worker.id = canonicalManagementId(worker.id);
       await this.#journal.put({ ...record, phase: 'committed', worker });

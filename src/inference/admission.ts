@@ -1,4 +1,4 @@
-import { InferenceError, checkSignal } from './errors.ts';
+import { InferenceError, checkSignal, requireInference } from './errors.ts';
 
 interface Waiting {
   signal: AbortSignal;
@@ -7,22 +7,26 @@ interface Waiting {
   dispose(): void;
 }
 
-/** One active request, bounded FIFO waiters, and independent queue deadlines. */
+/** Counted active slots, bounded FIFO waiters, and independent queue deadlines. */
 export class InferenceAdmission {
-  private active = false;
+  private active = 0;
   private closed = false;
   private waiting: Waiting[] = [];
   private readonly depth: number;
   private readonly timeoutMs: number;
-  constructor(depth: number, timeoutMs: number) { this.depth = depth; this.timeoutMs = timeoutMs; }
+  private readonly maximum: number;
+  constructor(depth: number, timeoutMs: number, maximum = 1) {
+    requireInference(Number.isSafeInteger(maximum) && maximum >= 1 && maximum <= 50, 'INFERENCE_POLICY');
+    this.depth = depth; this.timeoutMs = timeoutMs; this.maximum = maximum;
+  }
 
   get queued(): number { return this.waiting.length; }
-  get running(): number { return this.active ? 1 : 0; }
+  get running(): number { return this.active; }
 
   async acquire(signal: AbortSignal): Promise<() => void> {
     checkSignal(signal);
     if (this.closed) throw new InferenceError('INFERENCE_CLOSED');
-    if (!this.active) { this.active = true; return this.release(); }
+    if (this.active < this.maximum && this.waiting.length === 0) { this.active++; return this.release(); }
     if (this.waiting.length >= this.depth) throw new InferenceError('INFERENCE_QUEUE_FULL');
     return new Promise((resolve, reject) => {
       const remove = (error: unknown) => {
@@ -54,11 +58,11 @@ export class InferenceAdmission {
     return () => {
       if (released) return;
       released = true;
-      this.active = false;
+      this.active--;
       const next = this.waiting.shift();
       if (next === undefined) return;
       next.dispose();
-      this.active = true;
+      this.active++;
       next.resolve(this.release());
     };
   }

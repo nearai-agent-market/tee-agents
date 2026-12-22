@@ -18,7 +18,7 @@ function fixture(t: TestContext) {
   t.after(() => { store.close(); rmSync(directory, { recursive: true, force: true }); });
   return {
     get store() { return store; }, scope, directory,
-    worker(id = randomUUID()) { store.registerReadyWorker({ workerId: id, endpoint: 'http://127.0.0.1:1234', evidenceRef: 'local-fixture', validUntil: now + 1_000_000, mode: 'local' }); return id; },
+    worker(id: string = randomUUID()) { store.registerReadyWorker({ workerId: id, endpoint: 'http://127.0.0.1:1234', evidenceRef: 'local-fixture', validUntil: now + 1_000_000, mode: 'local' }); return id; },
     advance(ms: number) { now += ms; },
     reopen() { store.close(); store = new ControlStore(options); },
     restoreDatabase(path: string) { store.close(); copyFileSync(path, options.path); store = new ControlStore(options); },
@@ -27,6 +27,61 @@ function fixture(t: TestContext) {
 function checkpoint(lease: Lease): CheckpointRef {
   return { ...lease, ...version, id: randomUUID(), digest: `sha256:${'c'.repeat(64)}`, bytes: 42, createdAt: 1000, interrupted: false };
 }
+
+test('immutable enrollment and terminal suspension receipt survive reopen and fence fresh allocation', t => {
+  const f = fixture(t); f.worker('worker-first'); f.worker('worker-second');
+  const first = f.store.allocate(f.scope), saved = checkpoint(first);
+  assert.equal(f.store.enrollmentCheckpoint(first), undefined);
+  f.store.beginCheckpoint(first); f.store.commitCheckpoint(first, saved);
+  assert.equal(f.store.enrollmentCheckpoint(first), undefined);
+  f.store.finishSuspend(first, saved.id); f.reopen();
+  const receipt = f.store.suspendedWorker(f.scope)!;
+  assert.equal(receipt.lease.workerId, first.workerId); assert.equal(receipt.checkpoint.id, saved.id);
+  f.store.assertSuspended(first, receipt.checkpoint);
+  assert.equal(f.store.currentLease(f.scope), undefined);
+  assert.throws(() => f.store.allocate(f.scope), { code: 'DESTRUCTION_PENDING' });
+  f.store.recordWorkerDestroyed(first.workerId); const next = f.store.allocate(f.scope);
+  const pinned = f.store.enrollmentCheckpoint(next)!; assert.equal(pinned.id, saved.id);
+  const newer = checkpoint(next); f.store.beginCheckpoint(next); f.store.commitCheckpoint(next, newer); f.reopen();
+  assert.deepEqual(f.store.enrollmentCheckpoint(next), pinned);
+  assert.throws(() => f.store.assertSuspended(first, receipt.checkpoint), { code: 'SUSPENSION_UNCONFIRMED' });
+  assert.throws(() => f.store.assertWorkerBinding({ ...next, generation: first.generation }), { code: 'WORKER_ENROLLMENT_MISMATCH' });
+});
+
+test('RPC credentials are action scoped and terminal-safe without extending agent capabilities', t => {
+  const f = fixture(t); f.worker(); const lease = f.store.allocate(f.scope);
+  const agent = f.store.issueCapability(lease, 'inference', 30_000);
+  const ordinary = f.store.issueCapability(lease, 'worker', 30_000);
+  const suspend = f.store.issueWorkerRpcCapability(lease, 'suspend', 30_000);
+  const turn = f.store.issueWorkerRpcCapability(lease, 'turn', 30_000);
+  assert.throws(() => f.store.authenticateWorkerRpcCapability(agent, 'turn', lease), { code: 'UNAUTHORIZED' });
+  assert.throws(() => f.store.authenticateWorkerRpcCapability(ordinary, 'turn', lease), { code: 'UNAUTHORIZED' });
+  assert.throws(() => f.store.authenticateCapability(turn, 'inference'), { code: 'UNAUTHORIZED' });
+  assert.throws(() => f.store.authenticateWorkerRpcCapability(suspend, 'turn', lease), { code: 'UNAUTHORIZED' });
+  assert.throws(() => f.store.issueWorkerRpcCapability(lease, 'delete', 30_000), { code: 'DELETION_UNCONFIRMED' });
+  const ref = checkpoint(lease); f.store.beginCheckpoint(lease); f.store.commitCheckpoint(lease, ref); f.store.finishSuspend(lease, ref.id); f.reopen();
+  f.store.authenticateWorkerRpcCapability(suspend, 'suspend', lease);
+  assert.throws(() => f.store.authenticateWorkerRpcCapability(turn, 'turn', lease), { code: 'STALE_LEASE' });
+  assert.throws(() => f.store.authenticateCapability(agent, 'inference'), { code: 'UNAUTHORIZED' });
+  f.store.beginDeletion(f.scope); const deletion = f.store.issueWorkerRpcCapability(lease, 'delete', 30_000);
+  f.store.authenticateWorkerRpcCapability(deletion, 'delete', lease);
+  assert.throws(() => f.store.authenticateWorkerRpcCapability(suspend, 'suspend', lease), { code: 'THREAD_DELETED' });
+  assert.throws(() => f.store.authenticateWorkerRpcCapability(deletion, 'delete', { ...lease, tenantId: 'foreign' }), { code: 'UNAUTHORIZED' });
+  f.advance(30_001); assert.throws(() => f.store.authenticateWorkerRpcCapability(deletion, 'delete', lease), { code: 'UNAUTHORIZED' });
+});
+
+test('completed RPC turns require output tied to that exact checkpoint', t => {
+  const f = fixture(t); f.worker(); const lease = f.store.allocate(f.scope);
+  const accepted = f.store.acceptMessage(f.scope, 'message-1', version.packageDigest, 'blob-1'); f.store.nextMessage(lease);
+  assert.throws(() => f.store.assertTurnOutput(lease, accepted.id), { code: 'OUTPUT_REQUIRED' });
+  f.store.recordOutput(lease, accepted.id, 'blob-output'); f.store.assertTurnOutput(lease, accepted.id);
+  f.store.finishTurn(lease, accepted.id, 'completed');
+  const ref = checkpoint(lease); f.store.beginCheckpoint(lease); f.store.commitCheckpoint(lease, ref);
+  const canonical = f.store.latestCheckpoint(lease)!; f.store.assertCommittedTurn(lease, accepted.id, canonical);
+  assert.throws(() => f.store.assertCommittedTurn(lease, accepted.id, { ...canonical, bytes: 43 }), { code: 'CHECKPOINT_MISMATCH' });
+  const later = checkpoint(lease); f.store.beginCheckpoint(lease); f.store.commitCheckpoint(lease, later);
+  assert.throws(() => f.store.assertCommittedTurn(lease, accepted.id, f.store.latestCheckpoint(lease)!), { code: 'OUTPUT_UNCOMMITTED' });
+});
 
 test('duplicate resume uses one worker and a spent worker never returns to pool', async t => {
   const f = fixture(t); const first = f.worker(); f.worker();

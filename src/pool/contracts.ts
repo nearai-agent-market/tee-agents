@@ -74,6 +74,9 @@ export interface WorkerDiscovery {
   appId: string;
   instanceId: string;
   origin: string;
+  /** Paired expectations from the trusted bootstrap journal, never from health. */
+  bootstrapId?: string;
+  environmentDigest?: string;
 }
 /** Resolve the exact management worker; never return a load-balanced app endpoint. */
 export type DiscoverWorker = (workerId: string, signal: AbortSignal) => Promise<WorkerDiscovery | undefined>;

@@ -298,6 +298,16 @@ export class WorkerRpcService {
     return { status: 'suspended', checkpoint };
   }
   private output: (() => { output: unknown; committed: CheckpointRef | undefined }) | undefined;
+  /** Trusted health projection; a persisted assignment can never report unassigned after restart. */
+  async health(): Promise<{ everAssigned: boolean; threadId: string | null; phase: string; activeOperations: number }> {
+    await this.init();
+    const lease = this.assignment?.enrollment.lease ?? this.terminalLease;
+    return {
+      everAssigned: Boolean(lease), threadId: lease?.threadId ?? null,
+      phase: this.closed ? 'closed' : this.terminating ? 'terminal' : this.session?.supervisor.phase ?? (lease ? 'recovery-required' : 'unassigned'),
+      activeOperations: this.active ? 1 : 0,
+    };
+  }
   readonly handler = (request: IncomingMessage, response: ServerResponse): void => {
     void (async () => {
       invariant(request.socket instanceof TLSSocket && request.socket.encrypted, 'TLS_REQUIRED', 'Worker RPC requires TLS.', 400);

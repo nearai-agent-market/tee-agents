@@ -32,21 +32,28 @@ export class BackedCheckpointStore implements CheckpointStore {
   }
   async restore(request: RestoreRequest): Promise<CheckpointManifest> {
     invariant(request.checkpoint.tenantId === request.expectedScope.tenantId && request.checkpoint.threadId === request.expectedScope.threadId, 'CHECKPOINT_SCOPE', 'Checkpoint belongs to another thread.', 403);
-    const destination = this.directory(request.checkpoint);
+    await this.ensureSnapshot(request.checkpoint, request.guard);
+    // Manifest and every file digest are still checked by the normal checkpoint reader.
+    return this.files.restore(request);
+  }
+  /** Rehydrate trusted primary storage before an authorized remote-worker download. */
+  async ensureSnapshot(checkpoint: CheckpointRef, guard: OperationGuard): Promise<void> {
+    await guard.assertActive(); guard.signal.throwIfAborted();
+    const destination = this.directory(checkpoint);
     let missing = false;
     try { await lstat(destination); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') missing = true; else throw error; }
     if (missing) {
-      const receipt = await this.receipts.get(request.checkpoint);
+      const receipt = await this.receipts.get(checkpoint);
       const stage = join(dirname(destination), '.backup-restore-' + randomUUID());
       await mkdir(stage, { recursive: true, mode: 0o700 });
       try {
-        await this.backups.restore(request.expectedScope, receipt, stage, request.guard);
-        await request.guard.assertActive(); request.guard.signal.throwIfAborted();
+        await this.backups.restore(checkpoint, receipt, stage, guard);
+        await guard.assertActive(); guard.signal.throwIfAborted();
         await rename(stage, destination);
       } finally { await rm(stage, { recursive: true, force: true }); }
     }
-    // Manifest and every file digest are still checked by the normal checkpoint reader.
-    return this.files.restore(request);
+    await this.files.exportManifest(checkpoint, guard);
+    await guard.assertActive(); guard.signal.throwIfAborted();
   }
   async removeThread(scope: ThreadScope): Promise<void> {
     const guard = this.deletionGuard(scope);

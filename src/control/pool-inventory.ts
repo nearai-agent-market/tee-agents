@@ -110,6 +110,7 @@ export class SqlitePoolInventory implements PoolInventory {
       if (!current || current.revision !== revision) return undefined;
       if (this.read().mode !== 'active') return undefined;
       invariant(!current.everAssigned && ['booting', 'ready'].includes(current.state) && current.workerId === ready.workerId && current.releaseId === ready.releaseId && ready.validUntil > this.clock.now(), 'WORKER_NOT_READY', 'Readiness no longer matches an eligible worker.');
+      if (current.ready?.bootstrapId !== undefined || current.ready?.environmentDigest !== undefined) invariant(ready.bootstrapId === current.ready.bootstrapId && ready.environmentDigest === current.ready.environmentDigest, 'HEALTH_BOOTSTRAP_MISMATCH', 'Readiness refresh cannot replace the durable bootstrap binding.');
       const prior = this.db.prepare('SELECT spent,status FROM workers WHERE id=?').get(ready.workerId);
       invariant(!prior || prior.spent === 0 && ['booting', 'ready'].includes(String(prior.status)), 'WORKER_USED', 'Spent workers cannot rejoin the pool.');
       this.db.prepare('INSERT INTO workers(id,mode,status,ready_until,endpoint,evidence_ref) VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,ready_until=excluded.ready_until,endpoint=excluded.endpoint,evidence_ref=excluded.evidence_ref').run(ready.workerId, 'phala', 'ready', ready.validUntil, ready.origin, ready.id);

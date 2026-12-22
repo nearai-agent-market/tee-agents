@@ -4,6 +4,7 @@ import { createHash, X509Certificate } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
+import type { TLSSocket } from 'node:tls';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -38,14 +39,16 @@ async function stop(server: http.Server | https.Server): Promise<void> {
   server.closeAllConnections();
   await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
 }
-async function fixture(options: { mutate?: (value: ReturnType<typeof verdict>) => void; verifierDelay?: number; wrongPublicKey?: boolean; redirect?: boolean } = {}) {
-  const received: { path: string; auth: string | undefined; body: string }[] = [];
+async function fixture(options: { mutate?: (value: ReturnType<typeof verdict>) => void; verifierDelay?: number; wrongPublicKey?: boolean; redirect?: boolean; clientCertificate?: boolean } = {}) {
+  const received: { path: string; auth: string | undefined; body: string; clientSpki?: string }[] = [];
   const nonces: string[] = [];
   const spki = new X509Certificate(options.wrongPublicKey ? otherCert : cert).publicKey.export({ type: 'spki', format: 'der' });
-  const target = https.createServer({ cert, key }, async (request, response) => {
+  const target = https.createServer({ cert, key, ...(options.clientCertificate ? { requestCert: true, rejectUnauthorized: false } : {}) }, async (request, response) => {
     let body = '';
     for await (const chunk of request) body += String(chunk);
-    received.push({ path: request.url ?? '', auth: request.headers.authorization, body });
+    const peer = (request.socket as TLSSocket).getPeerCertificate();
+    const clientSpki = peer.raw ? createHash('sha256').update(new X509Certificate(peer.raw).publicKey.export({ type: 'spki', format: 'der' })).digest('hex') : undefined;
+    received.push({ path: request.url ?? '', auth: request.headers.authorization, body, ...(clientSpki ? { clientSpki } : {}) });
     const url = new URL(request.url ?? '/', 'https://worker.invalid');
     if (url.pathname === '/v1/attestation') {
       const nonce = url.searchParams.get('nonce')!;
@@ -84,6 +87,40 @@ test('real TLS evidence preflight sends no auth or source; sensitive request use
     assert.notEqual(f.nonces[0], f.nonces[1]);
     destination.close();
     await assert.rejects(destination.request('/upload', { body: 'must not send' }), /Reverify/);
+  } finally { await f.close(); }
+});
+
+test('mutual TLS identity is withheld until evidence passes and copied before async verification', async () => {
+  const f = await fixture({ clientCertificate: true });
+  const identity = { cert: Buffer.from(otherCert), key: Buffer.from(otherKey) };
+  try {
+    const connected = connectVerifiedDestination({ ...f.options, clientIdentity: identity });
+    identity.cert.fill(0); identity.key.fill(0);
+    const destination = await connected;
+    assert.equal(f.received.length, 1);
+    assert.equal(f.received[0]!.clientSpki, undefined);
+    await destination.request('/protected-callback', { method: 'POST', body: 'private checkpoint metadata' });
+    const expected = createHash('sha256').update(new X509Certificate(otherCert).publicKey.export({ type: 'spki', format: 'der' })).digest('hex');
+    assert.equal(f.received[1]!.clientSpki, expected);
+    assert.equal(f.received[1]!.body, 'private checkpoint metadata');
+    destination.close();
+  } finally { await f.close(); }
+});
+
+test('failed attestation never receives a configured client certificate', async () => {
+  const f = await fixture({ clientCertificate: true, mutate: value => { value.is_valid = false; } });
+  try {
+    await assert.rejects(connectVerifiedDestination({ ...f.options, clientIdentity: { cert: otherCert, key: otherKey } }));
+    assert.equal(f.received.length, 1);
+    assert.equal(f.received[0]!.clientSpki, undefined);
+  } finally { await f.close(); }
+});
+
+test('mismatched client identity fails with a bounded error before network I/O', async () => {
+  const f = await fixture({ clientCertificate: true });
+  try {
+    await assert.rejects(connectVerifiedDestination({ ...f.options, clientIdentity: { cert, key: otherKey } }), { code: 'CLIENT_IDENTITY_INVALID' });
+    assert.equal(f.received.length, 0);
   } finally { await f.close(); }
 });
 

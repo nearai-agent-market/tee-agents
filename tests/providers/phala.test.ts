@@ -3,25 +3,29 @@ import { mkdtemp, rm, stat, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { getComposeHash, type AppCompose } from '@phala/cloud';
 import { createPhalaApi, FileProvisionJournal, PhalaWorkerProvider, type PhalaApi, type PhalaTemplate, type CloudWorker, type ProvisionJournal } from '../../src/providers/phala.ts';
+import { createWorkerManifest, renderWorkerCompose, WORKER_ENVIRONMENT_KEYS } from '../../src/services/deployment.ts';
 
 const workerId = '550e8400e29b41d4a716446655440000';
 const dashedWorkerId = '550E8400-E29B-41D4-A716-446655440000';
 const opaqueId = 'cvmx7Qp2Yz9A';
 const template: PhalaTemplate = { namePrefix: 'test-worker', dockerCompose: 'services:\n  supervisor:\n    image: registry.example/supervisor@sha256:' + '11'.repeat(32) + '\n', instanceType: 'tdx.medium', osImage: 'dstack-0.6.7', approvedOsImageHash: 'cc'.repeat(32), approvedComposeHash: 'bb'.repeat(32), diskSizeGb: 20, kms: 'phala' };
 function deferred() { let resolve!: () => void; const promise = new Promise<void>(done => { resolve = done; }); return { promise, resolve }; }
-async function fixture() {
+async function fixture(environmentKeys: readonly string[] = []) {
   const directory = await mkdtemp(join(tmpdir(), 'tee-provision-test-'));
   const journal = new FileProvisionJournal(directory);
   const calls = { prepared: 0, committed: 0, deleted: 0, names: [] as string[] };
   let created: CloudWorker | null = null;
+  const approvedKeys = [...environmentKeys].sort();
   const api: PhalaApi = {
     async findByName(name) { calls.names.push(name); return created?.name === name ? created : null; },
     async findById(id) { return created?.id === id ? created : null; },
     async prepare(input) {
       calls.prepared++;
       assert.equal(input.compose_file?.public_logs, false);
-      assert.deepEqual(input.env_keys, []);
+      assert.deepEqual(input.env_keys, approvedKeys);
+      assert.deepEqual(input.compose_file?.allowed_envs, approvedKeys);
       assert.deepEqual(input.ssh_key_ids, []);
       assert.equal(input.guest_agent_gateway_access, 'closed');
       return { appId: 'aa'.repeat(20), composeHash: template.approvedComposeHash, token: 'test-only-one-time-token', osImageHash: template.approvedOsImageHash };
@@ -31,13 +35,108 @@ async function fixture() {
       assert.equal(input.app_id, 'aa'.repeat(20));
       assert.equal(input.compose_hash, template.approvedComposeHash);
       assert.equal(input.token, 'test-only-one-time-token');
+      assert.deepEqual(input.env_keys, approvedKeys);
       created = { id: workerId, name: calls.names.at(-1)!, appId: 'aa'.repeat(20), status: 'starting' };
       return created;
     },
     async destroy() { calls.deleted++; created = null; },
   };
-  return { api, calls, journal, directory, provider: new PhalaWorkerProvider({ api, journal, template }), async close() { await rm(directory, { recursive: true, force: true }); } };
+  return { api, calls, journal, directory, provider: new PhalaWorkerProvider({ api, journal, template: { ...template, environmentKeys } }), async close() { await rm(directory, { recursive: true, force: true }); } };
 }
+
+test('measured supervisor environment allowlist is identical at prepare and commit and immutable across retries', async () => {
+  const keys = ['TEE_WORKER_BOOTSTRAP', 'TEE_BOOTSTRAP_ID']; const f = await fixture(keys);
+  try {
+    keys.push('MUTATED_AFTER_CONSTRUCTION');
+    await f.provider.provision('sealed-bootstrap');
+    const restarted = new PhalaWorkerProvider({ api: f.api, journal: f.journal, template: { ...template, environmentKeys: ['TEE_BOOTSTRAP_ID', 'TEE_WORKER_BOOTSTRAP'] } });
+    await restarted.provision('sealed-bootstrap'); assert.equal(f.calls.committed, 1);
+    const changed = new PhalaWorkerProvider({ api: f.api, journal: f.journal, template: { ...template, environmentKeys: ['TEE_BOOTSTRAP_ID'] } });
+    await assert.rejects(changed.provision('sealed-bootstrap'), { code: 'PROVISION_CONFLICT' }); assert.equal(f.calls.committed, 1);
+  } finally { await f.close(); }
+});
+
+test('provisioning rejects duplicate, interpolated, malformed and unbounded environment allowlists before I/O', async () => {
+  const f = await fixture();
+  try {
+    for (const environmentKeys of [['KEY', 'KEY'], ['${KEY}'], ['KEY=value'], ['lowercase'], ['A'.repeat(129)], Array.from({ length: 65 }, (_, i) => `KEY_${i}`)]) {
+      assert.throws(() => new PhalaWorkerProvider({ api: f.api, journal: f.journal, template: { ...template, environmentKeys } }), { code: 'PHALA_TEMPLATE_INVALID' });
+    }
+    assert.equal(f.calls.prepared, 0); assert.equal(f.calls.committed, 0);
+  } finally { await f.close(); }
+});
+
+test('complete reviewed manifest is copied exactly into prepare with one stable name across management workers', async () => {
+  const f = await fixture(WORKER_ENVIRONMENT_KEYS);
+  try {
+    const supervisorImage = 'registry.example/supervisor@sha256:' + '11'.repeat(32);
+    const approved = createWorkerManifest({ supervisorImage, osImage: template.osImage });
+    const expected = structuredClone(approved.manifest);
+    const requests: { name: string; manifest: unknown }[] = [];
+    f.api.prepare = async input => {
+      f.calls.prepared++; requests.push({ name: input.name, manifest: structuredClone(input.compose_file) });
+      assert.deepEqual(input.compose_file, expected);
+      assert.equal(input.compose_file?.name, 'tee-agents-worker-v1');
+      assert.deepEqual(input.compose_file?.port_policy, { restrict_mode: true, ports: [{ port: 8443, pp: false }] });
+      assert.equal(input.guest_agent_gateway_access, 'closed');
+      assert.notEqual(input.name, input.compose_file?.name); assert.equal(input.compose_file_raw, undefined);
+      input.compose_file!.name = 'adapter-mutation';
+      return { appId: 'aa'.repeat(20), composeHash: approved.composeHash, osImageHash: template.approvedOsImageHash, token: 'test-only-token' };
+    };
+    f.api.commit = async input => {
+      f.calls.committed++; assert.equal(input.compose_hash, approved.composeHash);
+      return { id: workerId, name: requests.at(-1)!.name, appId: 'aa'.repeat(20), status: 'starting' };
+    };
+    const provider = new PhalaWorkerProvider({ api: f.api, journal: f.journal, template: {
+      ...template, dockerCompose: renderWorkerCompose({ supervisorImage }).dockerCompose,
+      environmentKeys: WORKER_ENVIRONMENT_KEYS, appCompose: approved.manifest, approvedComposeHash: approved.composeHash,
+    } });
+    approved.manifest.name = 'caller-mutation'; approved.manifest.allowed_envs!.push('CALLER_MUTATION');
+    await provider.provision('complete-a'); await provider.provision('complete-b');
+    assert.equal(requests.length, 2); assert.notEqual(requests[0]!.name, requests[1]!.name);
+    assert.deepEqual(requests[0]!.manifest, requests[1]!.manifest); assert.equal(f.calls.committed, 2);
+  } finally { await f.close(); }
+});
+
+test('complete manifest rejects unapproved hash and topology, environment or private-flag drift before I/O', async () => {
+  const f = await fixture(WORKER_ENVIRONMENT_KEYS);
+  try {
+    const supervisorImage = 'registry.example/supervisor@sha256:' + '11'.repeat(32);
+    const approved = createWorkerManifest({ supervisorImage, osImage: template.osImage });
+    const full = { ...template, dockerCompose: renderWorkerCompose({ supervisorImage }).dockerCompose, environmentKeys: WORKER_ENVIRONMENT_KEYS, appCompose: approved.manifest, approvedComposeHash: approved.composeHash };
+    assert.throws(() => new PhalaWorkerProvider({ api: f.api, journal: f.journal, template: { ...full, approvedComposeHash: 'bb'.repeat(32) } }), { code: 'UNAPPROVED_RELEASE' });
+    for (const drift of [
+      { name: '' }, { runner: 'bash' }, { docker_compose_file: template.dockerCompose }, { public_logs: true }, { public_sysinfo: true },
+      { public_tcbinfo: true }, { no_instance_id: true }, { kms_enabled: false }, { gateway_enabled: false },
+      { local_key_provider_enabled: true }, { key_provider: 'local' }, { allowed_envs: ['TEE_BOOTSTRAP_ID'] },
+    ] satisfies Partial<AppCompose>[]) {
+      const appCompose = { ...approved.manifest, ...drift };
+      assert.throws(() => new PhalaWorkerProvider({ api: f.api, journal: f.journal, template: { ...full, appCompose, approvedComposeHash: getComposeHash(appCompose, '0.6.7') } }), { code: 'PHALA_TEMPLATE_INVALID' });
+    }
+    assert.equal(f.calls.prepared, 0); assert.equal(f.calls.committed, 0);
+    f.api.prepare = async () => ({ appId: 'aa'.repeat(20), composeHash: 'ff'.repeat(32), osImageHash: template.approvedOsImageHash, token: 'test-only-token' });
+    await assert.rejects(new PhalaWorkerProvider({ api: f.api, journal: f.journal, template: full }).provision('server-manifest-drift'), { code: 'UNAPPROVED_RELEASE' });
+    assert.equal(f.calls.committed, 0);
+  } finally { await f.close(); }
+});
+
+test('pinned SDK normal compose_file preserves the reviewed manifest hash without the advanced raw feature', async t => {
+  const supervisorImage = 'registry.example/supervisor@sha256:' + '11'.repeat(32);
+  const approved = createWorkerManifest({ supervisorImage, osImage: template.osImage });
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async (_input: string | URL | Request, init?: RequestInit) => {
+    calls++;
+    const body = JSON.parse(String(init?.body)) as { compose_file: AppCompose; compose_file_raw?: string };
+    assert.equal(body.compose_file_raw, undefined); assert.equal(body.compose_file.name, 'tee-agents-worker-v1');
+    assert.deepEqual(body.compose_file.port_policy, { restrict_mode: true, ports: [{ port: 8443, pp: false }] });
+    assert.equal(body.compose_file.tproxy_enabled, undefined); // SDK's documented gateway alias normalization.
+    assert.equal(getComposeHash(body.compose_file, '0.6.7'), approved.composeHash);
+    return Response.json({ app_id: 'aa'.repeat(20), compose_hash: approved.composeHash, os_image_hash: template.approvedOsImageHash, token: 'test-only-token' });
+  });
+  const sdk = createPhalaApi({ apiKey: 'test-only-key', workspace: 'test-workspace' });
+  const response = await sdk.prepare({ name: 'management-worker-name', image: template.osImage, compose_file: approved.manifest as never, env_keys: [...WORKER_ENVIRONMENT_KEYS] }, AbortSignal.timeout(1000));
+  assert.equal(response.composeHash, approved.composeHash); assert.equal(calls, 1);
+});
 
 test('one committed worker for concurrent retries and after provider restart; not marked ready', async () => {
   const f = await fixture();

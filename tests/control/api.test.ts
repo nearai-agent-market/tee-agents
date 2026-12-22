@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import type { AddressInfo } from 'node:net';
 import { ControlStore } from '../../src/control/store.ts';
 import { TenantAuthenticator } from '../../src/control/auth.ts';
-import { ThreadContentStore } from '../../src/control/content.ts';
+import { ThreadContentStore, ThreadLocks } from '../../src/control/content.ts';
 import { createControlServer, MAX_HISTORY_RESPONSE_BYTES } from '../../src/control/api.ts';
 import type { ThreadScope } from '../../src/core/contracts.ts';
 import { randomUUID } from 'node:crypto';
@@ -39,6 +39,25 @@ test('API persists protected content before acknowledgment and keeps it out of m
   assert.equal(metadata.includes(Buffer.from(phrase)), false);
   assert.equal((await f.request(`/v1/threads/${thread.threadId}`, 'GET', undefined, 'b')).status, 404);
   assert.equal((await f.request(`/v1/threads/${thread.threadId}/messages`, 'POST', { text: phrase }, 'b', 'request-a')).status, 404);
+});
+
+test('terminal deletion releases the shared content lock before waiting for remote worker callbacks', { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  const scope = f.store.createThread('tenant-a', f.deployment);
+  const locks = new ThreadLocks(); const token = randomBytes(32).toString('hex'); let observedFence = false;
+  const server = createControlServer({ store: f.store, content: f.content, locks,
+    auth: new TenantAuthenticator([{ tenantId: 'tenant-a', token }]),
+    removeContent: async () => {
+      // Simulate worker shutdown waiting for a callback that must take this lock.
+      await locks.run(scope, async () => { observedFence = f.store.authority.contains(scope); });
+    },
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { await new Promise<void>(resolve => server.close(() => resolve())); });
+  const address = server.address() as AddressInfo;
+  const response = await fetch(`http://127.0.0.1:${address.port}/v1/threads/${scope.threadId}`, { method: 'DELETE', headers: { authorization: `Bearer ${token}` } });
+  assert.equal(response.status, 200); assert.equal(observedFence, true);
+  assert.equal(f.store.getThread(scope).status, 'deleted');
 });
 
 test('conflicting retry is rejected before retaining any rejected content', async t => {

@@ -90,7 +90,7 @@ function deletionAuthorized(entry: PoolEntry): boolean {
   } catch { return false; }
   return false;
 }
-const permanentFailures = new Set(['UNAPPROVED_RELEASE', 'ATTESTATION_REJECTED', 'CHANNEL_BINDING_REJECTED', 'WRONG_INSTANCE', 'HEALTH_IDENTITY_MISMATCH', 'HEALTH_RELEASE_MISMATCH', 'WORKER_USED', 'WORKER_FAILED', 'INVALID_EVIDENCE', 'INVALID_ORIGIN', 'INVALID_VERIFIER', 'PROVISION_CONFLICT']);
+const permanentFailures = new Set(['UNAPPROVED_RELEASE', 'ATTESTATION_REJECTED', 'CHANNEL_BINDING_REJECTED', 'WRONG_INSTANCE', 'HEALTH_IDENTITY_MISMATCH', 'HEALTH_RELEASE_MISMATCH', 'HEALTH_BOOTSTRAP_MISMATCH', 'BOOTSTRAP_EXPECTATION_REQUIRED', 'WORKER_USED', 'WORKER_FAILED', 'INVALID_EVIDENCE', 'INVALID_ORIGIN', 'INVALID_VERIFIER', 'PROVISION_CONFLICT']);
 
 async function settleOperations(operations: readonly Promise<void>[]): Promise<void> {
   const outcomes = await Promise.allSettled(operations);
@@ -213,6 +213,7 @@ export class WarmPoolController {
       invariant(discovery !== undefined && discovery.status !== 'booting', 'WORKER_BOOTING', 'The cloud worker is still booting.', 503);
       invariant(discovery.status !== 'failed', 'WORKER_FAILED', 'The cloud worker failed.');
       invariant(discovery.workerId === claimed.workerId, 'HEALTH_IDENTITY_MISMATCH', 'Discovery returned another management worker.');
+      if (claimed.ready?.bootstrapId !== undefined || claimed.ready?.environmentDigest !== undefined) invariant(discovery.bootstrapId === claimed.ready.bootstrapId && discovery.environmentDigest === claimed.ready.environmentDigest, 'HEALTH_BOOTSTRAP_MISMATCH', 'Readiness refresh cannot replace an enrolled bootstrap configuration.');
       const proof = await ReadinessProof.verify(discovery, this.#release, this.#readiness, AbortSignal.timeout((this.#readiness.evidenceTimeoutMs ?? 30_000) + (this.#readiness.healthTimeoutMs ?? 5_000) + 1000));
       if (this.#closed || this.#draining) return;
       const changed = await this.#inventory.markReady(claimed.id, claimed.revision, proof);

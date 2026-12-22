@@ -19,6 +19,8 @@ export interface DeploymentApproval {
 }
 
 export interface InferenceLimits {
+  /** One isolated SDK client per active request; omitted legacy policies remain serial. */
+  maxConcurrentRequests?: number;
   requestBytes: number;
   responseBytes: number;
   maxOutputTokens: number;

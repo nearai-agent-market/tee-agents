@@ -49,7 +49,7 @@ export class VerifiedChatGateway {
   constructor(policy: InferencePolicy, dependencies: GatewayDependencies) {
     this.policy = validatePolicy(policy);
     this.dependencies = dependencies;
-    this.admission = new InferenceAdmission(this.policy.limits.queueDepth, this.policy.limits.queueTimeoutMs);
+    this.admission = new InferenceAdmission(this.policy.limits.queueDepth, this.policy.limits.queueTimeoutMs, this.policy.limits.maxConcurrentRequests);
   }
 
   get state(): { active: number; queued: number } { return { active: this.admission.running, queued: this.admission.queued }; }

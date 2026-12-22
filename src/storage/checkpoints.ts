@@ -23,6 +23,13 @@ export interface CheckpointManifest {
 }
 export interface CaptureRequest { lease: Lease; version: RuntimeVersion; interrupted: boolean; roots: MutableRoot[]; guard: OperationGuard }
 export interface RestoreRequest { checkpoint: CheckpointRef; expectedScope: ThreadScope; expectedVersion: RuntimeVersion; targets: MutableRoot[]; guard: OperationGuard }
+export interface SnapshotImportRequest {
+  checkpoint: CheckpointRef;
+  manifest: Uint8Array;
+  /** Exactly the requested bytes, bounded to one MiB; paths never cross the transfer boundary. */
+  readChunk(fileIndex: number, offset: number, bytes: number): Promise<Uint8Array>;
+  guard: OperationGuard;
+}
 export interface CheckpointStore {
   capture(request: CaptureRequest): Promise<CheckpointRef>;
   restore(request: RestoreRequest): Promise<CheckpointManifest>;
@@ -228,12 +235,24 @@ export class FileCheckpointStore implements CheckpointStore {
     } finally { await input.close(); await output?.close(); }
   }
 
-  async restore({ checkpoint, expectedScope, expectedVersion, targets, guard }: RestoreRequest): Promise<CheckpointManifest> {
-    validateRoots(targets); versionValid(expectedVersion); safeId(checkpoint.id);
-    invariant(checkpoint.tenantId === expectedScope.tenantId && checkpoint.threadId === expectedScope.threadId, 'CHECKPOINT_SCOPE', 'Checkpoint belongs to another thread.', 403);
-    invariant(sameVersion(checkpoint, expectedVersion), 'CHECKPOINT_VERSION', 'Checkpoint runtime pins do not match.');
+  /** Validate exactly the same manifest schema used by ordinary restores. */
+  parseManifest(encoded: Uint8Array, checkpoint: CheckpointRef): CheckpointManifest {
+    invariant(encoded.byteLength <= this.limits.maxManifestBytes, 'CHECKPOINT_QUOTA', 'Checkpoint manifest quota exceeded.');
+    invariant(`sha256:${createHash('sha256').update(encoded).digest('hex')}` === checkpoint.digest, 'CHECKPOINT_DIGEST', 'Checkpoint manifest digest mismatch.');
+    let manifest: CheckpointManifest;
+    try { manifest = JSON.parse(Buffer.from(encoded).toString()) as CheckpointManifest; } catch { throw new Error('Invalid checkpoint manifest JSON.'); }
+    invariant(manifest && Array.isArray(manifest.roots) && manifest.roots.length >= 2 && manifest.roots.length <= MUTABLE_ROOTS.length, 'CHECKPOINT_ROOT', 'Invalid checkpoint root set.');
+    const targets = manifest.roots.map(name => ({ name, directory: path.join(this.root, name) }));
+    validateRoots(targets);
+    this.validateManifest(manifest, checkpoint, targets);
+    return manifest;
+  }
+
+  /** Immutable supervisor-owned snapshot metadata; caller must authorize this exact checkpoint. */
+  async exportManifest(checkpoint: CheckpointRef, guard: OperationGuard): Promise<Buffer> {
+    safeId(checkpoint.id);
     await active(guard);
-    const source = path.join(this.threadPath(expectedScope), checkpoint.id);
+    const source = path.join(this.threadPath(checkpoint), checkpoint.id);
     await plainDirectory(source);
     const handle = await open(path.join(source, 'manifest.json'), constants.O_RDONLY | constants.O_NOFOLLOW);
     let encoded: Buffer;
@@ -248,9 +267,94 @@ export class FileCheckpointStore implements CheckpointStore {
       }
       invariant((await handle.read(Buffer.alloc(1), 0, 1, position)).bytesRead === 0, 'CHECKPOINT_MANIFEST', 'Checkpoint manifest changed.');
     } finally { await handle.close(); }
-    invariant(`sha256:${createHash('sha256').update(encoded).digest('hex')}` === checkpoint.digest, 'CHECKPOINT_DIGEST', 'Checkpoint manifest digest mismatch.');
-    let manifest: CheckpointManifest;
-    try { manifest = JSON.parse(encoded.toString()) as CheckpointManifest; } catch { throw new Error('Invalid checkpoint manifest JSON.'); }
+    this.parseManifest(encoded, checkpoint); await active(guard); return encoded;
+  }
+
+  /** Return one bounded chunk. Import verifies the complete file digest before publication. */
+  async readSnapshotChunk(checkpoint: CheckpointRef, fileIndex: number, offset: number, bytes: number, guard: OperationGuard): Promise<Buffer> {
+    const manifest = this.parseManifest(await this.exportManifest(checkpoint, guard), checkpoint);
+    invariant(Number.isSafeInteger(fileIndex) && fileIndex >= 0 && fileIndex < manifest.files.length, 'CHECKPOINT_CHUNK', 'Invalid file index.');
+    const file = manifest.files[fileIndex]!;
+    invariant(Number.isSafeInteger(offset) && offset >= 0 && Number.isSafeInteger(bytes) && bytes > 0 && bytes <= 1024 * 1024 && offset + bytes <= file.bytes, 'CHECKPOINT_CHUNK', 'Invalid checkpoint chunk.');
+    const source = path.join(this.threadPath(checkpoint), checkpoint.id, file.root, file.path);
+    await plainDirectory(path.dirname(source)); await active(guard);
+    const handle = await open(source, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const before = await handle.stat();
+      invariant(before.isFile() && before.nlink === 1 && before.size === file.bytes, 'CHECKPOINT_CHANGED', 'Snapshot file metadata changed.');
+      const result = Buffer.alloc(bytes); let position = 0;
+      while (position < bytes) {
+        const read = await handle.read(result, position, bytes - position, offset + position);
+        invariant(read.bytesRead > 0, 'CHECKPOINT_CHANGED', 'Snapshot file changed.'); position += read.bytesRead;
+      }
+      const after = await handle.stat();
+      invariant(before.size === after.size && before.mtimeMs === after.mtimeMs && before.ctimeMs === after.ctimeMs && after.nlink === 1, 'CHECKPOINT_CHANGED', 'Snapshot file changed.');
+      await active(guard); return result;
+    } finally { await handle.close(); }
+  }
+
+  /** Import through bounded reads, then atomically publish a fully checked, fsynced snapshot. */
+  async importSnapshot({ checkpoint, manifest: input, readChunk, guard }: SnapshotImportRequest): Promise<void> {
+    safeId(checkpoint.id); invariant(input.byteLength <= this.limits.maxManifestBytes, 'CHECKPOINT_QUOTA', 'Checkpoint manifest quota exceeded.');
+    const encoded = Buffer.from(input), manifest = this.parseManifest(encoded, checkpoint);
+    await active(guard);
+    const parent = this.threadPath(checkpoint), created = await plainDirectory(parent, true);
+    const target = path.join(parent, checkpoint.id), staging = path.join(parent, `.pending-import-${randomUUID()}`);
+    try { await lstat(target); invariant(false, 'CHECKPOINT_EXISTS', 'Immutable checkpoint already exists.'); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    await mkdir(staging, { mode: 0o700 }); let published = false;
+    const directories = new Set([staging]);
+    const make = async (directory: string) => {
+      for (const made of await plainDirectory(directory, true)) directories.add(made);
+      directories.add(directory);
+    };
+    try {
+      for (const root of manifest.roots) await make(path.join(staging, root));
+      for (const directory of manifest.directories) await make(path.join(staging, directory.root, directory.path));
+      for (let index = 0; index < manifest.files.length; index++) {
+        const file = manifest.files[index]!, destination = path.join(staging, file.root, file.path);
+        await make(path.dirname(destination)); await active(guard);
+        const handle = await open(destination, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+        try {
+          const hash = createHash('sha256'); let offset = 0;
+          while (offset < file.bytes) {
+            await active(guard); const size = Math.min(1024 * 1024, file.bytes - offset);
+            const chunk = await readChunk(index, offset, size);
+            invariant(chunk instanceof Uint8Array && chunk.byteLength === size, 'CHECKPOINT_CHUNK', 'Transfer chunk size differs.');
+            await active(guard); hash.update(chunk);
+            let written = 0;
+            while (written < size) {
+              const result = await handle.write(chunk, written, size - written, offset + written);
+              invariant(result.bytesWritten > 0, 'CHECKPOINT_WRITE', 'Unable to write imported snapshot.'); written += result.bytesWritten;
+            }
+            offset += size;
+          }
+          invariant(hash.digest('hex') === file.digest, 'CHECKPOINT_DIGEST', 'Transferred file digest differs.');
+          await handle.chmod(file.mode); await this.durability.file(handle);
+        } finally { await handle.close(); }
+      }
+      const handle = await open(path.join(staging, 'manifest.json'), constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+      try { await handle.writeFile(encoded); await this.durability.file(handle); } finally { await handle.close(); }
+      for (const directory of [...directories].sort((a, b) => b.length - a.length)) await this.durability.directory(directory);
+      await active(guard);
+      // Publication is immutable. A concurrent import may not replace an existing populated snapshot.
+      await rename(staging, target); published = true;
+      await this.durability.directory(parent);
+      for (const directory of [this.root, path.dirname(this.root), path.dirname(parent)]) await this.durability.directory(directory);
+      for (const directory of created.reverse()) {
+        await this.durability.directory(directory);
+        await this.durability.directory(path.dirname(directory));
+      }
+      await active(guard);
+    } finally { if (!published) await rm(staging, { recursive: true, force: true }); }
+  }
+
+  async restore({ checkpoint, expectedScope, expectedVersion, targets, guard }: RestoreRequest): Promise<CheckpointManifest> {
+    validateRoots(targets); versionValid(expectedVersion); safeId(checkpoint.id);
+    invariant(checkpoint.tenantId === expectedScope.tenantId && checkpoint.threadId === expectedScope.threadId, 'CHECKPOINT_SCOPE', 'Checkpoint belongs to another thread.', 403);
+    invariant(sameVersion(checkpoint, expectedVersion), 'CHECKPOINT_VERSION', 'Checkpoint runtime pins do not match.');
+    const source = path.join(this.threadPath(expectedScope), checkpoint.id);
+    const manifest = this.parseManifest(await this.exportManifest(checkpoint, guard), checkpoint);
     this.validateManifest(manifest, checkpoint, targets);
     const stages = new Map<MutableRootName, string>();
     const installed: MutableRoot[] = [];
@@ -305,6 +409,7 @@ export class FileCheckpointStore implements CheckpointStore {
 
   private validateManifest(manifest: CheckpointManifest, ref: CheckpointRef, targets: MutableRoot[]): void {
     invariant(manifest && manifest.format === 1 && manifest.checkpoint && Array.isArray(manifest.roots) && Array.isArray(manifest.files) && Array.isArray(manifest.directories), 'CHECKPOINT_MANIFEST', 'Invalid checkpoint manifest.');
+    invariant(Object.keys(manifest).every(key => ['format', 'checkpoint', 'roots', 'directories', 'files'].includes(key)), 'CHECKPOINT_MANIFEST', 'Unknown manifest field.');
     const { digest: ignored, ...withoutDigest } = ref;
     invariant(Object.keys(withoutDigest).every(key => manifest.checkpoint[key as keyof typeof withoutDigest] === withoutDigest[key as keyof typeof withoutDigest]), 'CHECKPOINT_MANIFEST', 'Checkpoint metadata mismatch.');
     invariant(JSON.stringify([...manifest.roots].sort()) === JSON.stringify(targets.map(t => t.name).sort()), 'CHECKPOINT_ROOT', 'Restore root set does not match checkpoint.');
@@ -312,6 +417,7 @@ export class FileCheckpointStore implements CheckpointStore {
     const seen = new Set<string>();
     let bytes = 0;
     for (const entry of [...manifest.directories, ...manifest.files]) {
+      invariant(entry && typeof entry === 'object' && !Array.isArray(entry), 'CHECKPOINT_MANIFEST', 'Invalid checkpoint entry.');
       knownRoot(entry.root); safeRelative(entry.path, this.limits.maxDepth);
       invariant(manifest.roots.includes(entry.root), 'CHECKPOINT_ROOT', 'Manifest references an absent root.');
       const key = `${entry.root}/${entry.path}`;

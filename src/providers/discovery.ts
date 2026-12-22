@@ -69,7 +69,9 @@ export function createPhalaDiscoveryApi(options: { apiKey: string; workspace: st
         catch (error) { if (typeof error === 'object' && error !== null && 'status' in error && error.status === 404) return null; throw error; }
       });
     },
-    network(workerId, signal) { const uuid = canonicalManagementId(workerId); return call(() => getCvmNetwork(client(signal), { uuid })); },
+    // The pinned default schema omits ingress. Keep raw metadata so discovery
+    // can validate and enforce an explicitly reported measured port policy.
+    network(workerId, signal) { const uuid = canonicalManagementId(workerId); return call(() => getCvmNetwork(client(signal), { uuid }, { schema: false })); },
   };
 }
 
@@ -164,6 +166,24 @@ function identity(row: Record<string, unknown>, workerId: string): { recordId: s
   return { recordId: String(row.id), appId: hex(row.app_id, 20), instanceId: hex(row.instance_id, 20), gatewayDomain: domain(gateway.base_domain) };
 }
 
+/** Management metadata is a discovery constraint, never a substitute for attestation. */
+function assertIngress(value: unknown, guestPort: number): void {
+  if (value == null) return;
+  const ingress = object(value);
+  invariant(typeof ingress.gateway_enabled === 'boolean' && Object.keys(ingress).every(key => key === 'gateway_enabled' || key === 'port_policy'), 'PHALA_NETWORK_INVALID', 'Phala returned invalid gateway ingress metadata.');
+  invariant(ingress.gateway_enabled, 'PHALA_ENDPOINT_DENIED', 'The worker gateway is disabled.');
+  if (ingress.port_policy == null) return;
+  const policy = object(ingress.port_policy);
+  invariant(typeof policy.restrict_mode === 'boolean' && Array.isArray(policy.ports) && policy.ports.length <= 512 && Object.keys(policy).every(key => key === 'restrict_mode' || key === 'ports'), 'PHALA_NETWORK_INVALID', 'Phala returned an invalid or unbounded port policy.');
+  const ports = new Map<number, boolean>();
+  for (const raw of policy.ports) {
+    const port = object(raw);
+    invariant(Number.isSafeInteger(port.port) && Number(port.port) > 0 && Number(port.port) <= 65535 && (port.pp === undefined || typeof port.pp === 'boolean') && Object.keys(port).every(key => key === 'port' || key === 'pp') && !ports.has(Number(port.port)), 'PHALA_NETWORK_INVALID', 'Phala returned an invalid or repeated gateway port.');
+    ports.set(Number(port.port), port.pp === true);
+  }
+  invariant((policy.restrict_mode === false || ports.has(guestPort)) && ports.get(guestPort) !== true, 'PHALA_ENDPOINT_DENIED', 'The worker port is denied or requires an incompatible PROXY header.');
+}
+
 export function createPhalaWorkerDiscovery(options: { api: PhalaDiscoveryApi; routing: InstanceRoutingPolicy; dns?: RoutingDns; timeoutMs?: number }): DiscoverWorker {
   const routing = validateRouting(options.routing); const dns = options.dns ?? systemRoutingDns;
   const timeoutMs = positiveInteger(options.timeoutMs ?? 10_000, 120_000);
@@ -178,24 +198,25 @@ export function createPhalaWorkerDiscovery(options: { api: PhalaDiscoveryApi; ro
       if (!initial) return undefined;
       invariant(routing.gatewayDomains.includes(initial.gatewayDomain), 'PHALA_ROUTING_POLICY', 'The worker gateway is outside the reviewed routing policy.');
       const network = object(await bounded(options.api.network(workerId, signal), signal));
+      invariant(typeof network.is_online === 'boolean' && typeof network.is_public === 'boolean' && (network.error === null || typeof network.error === 'string' && network.error.length <= 2048), 'PHALA_NETWORK_INVALID', 'Phala returned invalid gateway state.');
       if (network.is_online !== true || network.is_public !== true || network.error !== null) return undefined;
+      assertIngress(network.ingress, routing.guestPort);
       let destination: string;
       if (routing.kind === 'gateway-passthrough') {
-        invariant(Array.isArray(network.public_urls), 'PHALA_ENDPOINT_MISSING', 'Phala has no published instance endpoint.');
-        const choices = new Set<string>();
-        for (const rawPair of network.public_urls) {
+        invariant(network.public_urls == null || Array.isArray(network.public_urls) && network.public_urls.length <= 512, 'PHALA_ENDPOINT_INVALID', 'Phala returned an invalid or unbounded endpoint list.');
+        for (const rawPair of network.public_urls ?? []) {
           const pair = object(rawPair); const instance = origin(pair.instance); const app = origin(pair.app);
-          for (const suffix of ['', 's']) {
-            const tail = `-${routing.guestPort}${suffix}.${initial.gatewayDomain}`;
-            if (instance.hostname === initial.instanceId + tail) {
-              invariant(app.hostname === initial.appId + tail, 'PHALA_ENDPOINT_IDENTITY', 'Published app and instance routes differ.');
-              // The documented s suffix switches the exact published instance/port to passthrough.
-              choices.add(`https://${initial.instanceId}-${routing.guestPort}s.${initial.gatewayDomain}`);
-            }
+          const instanceRoute = instance.hostname.match(/^([a-f0-9]{40})-([0-9]+)(s?)\.(.+)$/), appRoute = app.hostname.match(/^([a-f0-9]{40})-([0-9]+)(s?)\.(.+)$/);
+          invariant(instanceRoute && appRoute && [instanceRoute[2], appRoute[2]].every(port => Number.isSafeInteger(Number(port)) && Number(port) > 0 && Number(port) <= 65535 && String(Number(port)) === port), 'PHALA_ENDPOINT_INVALID', 'Phala returned a malformed published gateway route.');
+          if (Number(instanceRoute[2]) === routing.guestPort || Number(appRoute[2]) === routing.guestPort) {
+            invariant(instanceRoute && appRoute && instanceRoute[1] === initial.instanceId && appRoute[1] === initial.appId && Number(instanceRoute[2]) === routing.guestPort && Number(appRoute[2]) === routing.guestPort && instanceRoute[3] === appRoute[3] && instanceRoute[4] === initial.gatewayDomain && appRoute[4] === initial.gatewayDomain, 'PHALA_ENDPOINT_IDENTITY', 'Published app and instance routes differ from the approved worker route.');
           }
         }
-        invariant(choices.size === 1, 'PHALA_ENDPOINT_MISSING', 'No unambiguous exact-instance passthrough route matches policy.');
-        destination = [...choices][0]!;
+        // public_urls is a Compose-derived convenience list and omits host
+        // listeners. The documented gateway SNI rule also routes those ports:
+        // https://docs.phala.com/phala-cloud/networking/tls-passthrough
+        destination = `https://${initial.instanceId}-${routing.guestPort}s.${initial.gatewayDomain}`;
+        invariant(new URL(destination).hostname.length <= 253, 'PHALA_ENDPOINT_INVALID', 'The exact instance hostname is too long.');
       } else {
         const hostname = initial.instanceId + '.' + routing.domainSuffix;
         const [txt, cnames] = await Promise.all([

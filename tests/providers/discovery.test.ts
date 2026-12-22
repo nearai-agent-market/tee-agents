@@ -125,6 +125,48 @@ test('published instance route is selected and switched to documented TLS passth
   assert.deepEqual(calls, ['info:' + workerId, 'network:' + workerId, 'info:' + workerId]);
 });
 
+test('host-network listener discovery does not require the port in Compose-derived public URLs', async () => {
+  const hostRouting = { ...routing, guestPort: 8443 };
+  for (const publicUrls of [undefined, null, [], network().public_urls]) {
+    const cloud = api({ async network() { return network({ public_urls: publicUrls, ingress: { gateway_enabled: true, port_policy: { restrict_mode: true, ports: [{ port: 8443, pp: false }] } } }); } });
+    const found = await createPhalaWorkerDiscovery({ api: cloud, routing: hostRouting })(workerId, healthySignal());
+    assert.equal(found?.origin, `https://${instanceId}-8443s.${gateway}`);
+    assert.equal(found?.instanceId, instanceId); assert.equal('ready' in found!, false);
+  }
+});
+
+test('host-network discovery rejects contradictory same-port pairs and changes to management identity', async () => {
+  const hostRouting = { ...routing, guestPort: 8443 };
+  for (const pair of [
+    { app: `https://${appId}-8443.${gateway}`, instance: `https://${appId}-8443.${gateway}` },
+    { app: `https://${'bb'.repeat(20)}-8443.${gateway}`, instance: `https://${instanceId}-8443.${gateway}` },
+    { app: `https://${appId}-8443.${gateway}`, instance: `https://${instanceId}-443.${gateway}` },
+    { app: `https://${appId}-8443.other.phala.network`, instance: `https://${instanceId}-8443.other.phala.network` },
+    { app: `https://${appId}-8443.${gateway}`, instance: `https://${instanceId}-8443s.${gateway}` },
+    { app: `https://malformed-8443.${gateway}`, instance: `https://malformed-8443.${gateway}` },
+  ]) await assert.rejects(createPhalaWorkerDiscovery({ api: api({ async network() { return network({ public_urls: [pair] }); } }), routing: hostRouting })(workerId, healthySignal()));
+  let calls = 0;
+  const changed = api({ async info() { return info({ instance_id: ++calls === 1 ? instanceId : 'ff'.repeat(20) }); }, async network() { return network({ public_urls: [] }); } });
+  await assert.rejects(createPhalaWorkerDiscovery({ api: changed, routing: hostRouting })(workerId, healthySignal()), { code: 'PHALA_WORKER_CHANGED' });
+});
+
+test('reported ingress rejects denied TLS ports, PROXY headers and malformed policy metadata', async () => {
+  const hostRouting = { ...routing, guestPort: 8443 };
+  for (const ingress of [
+    { gateway_enabled: false, port_policy: null },
+    { gateway_enabled: true, port_policy: { restrict_mode: true, ports: [] } },
+    { gateway_enabled: true, port_policy: { restrict_mode: true, ports: [{ port: 8090 }] } },
+    { gateway_enabled: true, port_policy: { restrict_mode: false, ports: [{ port: 8443, pp: true }] } },
+    { gateway_enabled: true, port_policy: { restrict_mode: 'false', ports: [] } },
+    { gateway_enabled: true, port_policy: { restrict_mode: true, ports: [{ port: 8443, pp: 'false' }] } },
+    { gateway_enabled: true, port_policy: { restrict_mode: true, ports: [{ port: 8443 }, { port: 8443 }] } },
+    { gateway_enabled: true, port_policy: { restrict_mode: false, ports: [{ port: 65536 }] } },
+  ]) await assert.rejects(createPhalaWorkerDiscovery({ api: api({ async network() { return network({ ingress, public_urls: [] }); } }), routing: hostRouting })(workerId, healthySignal()));
+  for (const ingress of [undefined, null, { gateway_enabled: true, port_policy: null }, { gateway_enabled: true, port_policy: { restrict_mode: false, ports: [] } }]) {
+    assert.equal((await createPhalaWorkerDiscovery({ api: api({ async network() { return network({ ingress, public_urls: [] }); } }), routing: hostRouting })(workerId, healthySignal()))?.origin, `https://${instanceId}-8443s.${gateway}`);
+  }
+});
+
 test('management UUID normalization does not accept a name, app ID, or instance alias', async () => {
   assert.equal(canonicalManagementId('550e8400-e29b-41d4-a716-446655440000'), workerId);
   let calls = 0; const discover = createPhalaWorkerDiscovery({ api: api({ async info() { calls++; return info(); } }), routing });
@@ -201,11 +243,13 @@ test('production factory uses actual pinned SDK pagination, workspace and exact 
   t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
     requests.push({ url, headers: new Headers(init?.headers), method: init?.method, redirect: init?.redirect });
-    const value = url.pathname.endsWith('/paginated') ? { page: 1, page_size: 5, pages: 1, total: 1, items: [{ ...info(), name: 'worker-name', resource: {} }] } : url.pathname.endsWith('/network') ? { ...network(), internal_ip: null, latest_handshake: null } : { ...info(), name: 'worker-name', resource: { memory_in_mb: 4096 } };
+    const value = url.pathname.endsWith('/paginated') ? { page: 1, page_size: 5, pages: 1, total: 1, items: [{ ...info(), name: 'worker-name', resource: {} }] } : url.pathname.endsWith('/network') ? { ...network(), internal_ip: null, latest_handshake: null, ingress: { gateway_enabled: true, port_policy: { restrict_mode: true, ports: [{ port: 8443, pp: false }] } } } : { ...info(), name: 'worker-name', resource: { memory_in_mb: 4096 } };
     return Response.json(value);
   });
   const sdk = createPhalaDiscoveryApi({ apiKey: 'test-only-key', workspace: 'test-workspace' });
-  await sdk.listPage(1, 5, healthySignal()); await sdk.info(workerId, healthySignal()); await sdk.network(workerId, healthySignal());
+  await sdk.listPage(1, 5, healthySignal()); await sdk.info(workerId, healthySignal());
+  const rawNetwork = await sdk.network(workerId, healthySignal()) as Record<string, unknown>;
+  assert.deepEqual(rawNetwork.ingress, { gateway_enabled: true, port_policy: { restrict_mode: true, ports: [{ port: 8443, pp: false }] } });
   assert.equal(requests.length, 3);
   for (const request of requests) {
     assert.equal(request.url.origin, new URL(PHALA_API_ORIGIN).origin);

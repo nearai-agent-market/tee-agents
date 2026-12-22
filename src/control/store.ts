@@ -9,6 +9,7 @@ import { digest, identifier, positiveInteger } from '../core/validate.ts';
 import { AuthorityLedger } from './authority.ts';
 import { SqlitePoolInventory, poolWorkerTransition } from './pool-inventory.ts';
 import type { BackupReceipt } from '../backup/restic.ts';
+import type { WorkerRpcAction } from '../worker/rpc.ts';
 
 type Row = Record<string, string | number | null>;
 export type ThreadStatus = 'suspended' | 'active' | 'checkpointing' | 'interrupted' | 'deleting' | 'deleted';
@@ -19,6 +20,7 @@ export interface ThreadRecord extends ThreadScope, RuntimeVersion {
 export interface MessageRecord { id: string; contentRef: string; status: string; duplicate: boolean }
 export interface MessageHistoryRecord { id: string; status: string; createdAt: number; outputRef?: string }
 export interface MessagePage { messages: MessageHistoryRecord[]; nextCursor?: string }
+export interface WorkerEnrollmentRecord { lease: Lease; checkpoint?: CheckpointRef }
 export interface StoreOptions { path: string; authorityDirectory: string; mode: 'local' | 'phala'; maxWorkers?: number; clock?: Clock }
 
 const schema = `
@@ -30,10 +32,14 @@ CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY,tenant TEXT NOT NULL,depl
 CREATE INDEX IF NOT EXISTS thread_tenant ON threads(tenant,id);
 CREATE TABLE IF NOT EXISTS leases(thread TEXT PRIMARY KEY REFERENCES threads(id),tenant TEXT NOT NULL,worker TEXT NOT NULL UNIQUE REFERENCES workers(id),generation INTEGER NOT NULL,epoch TEXT NOT NULL,expires INTEGER NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS worker_bindings(worker TEXT PRIMARY KEY REFERENCES workers(id),tenant TEXT NOT NULL,thread TEXT NOT NULL REFERENCES threads(id),generation INTEGER NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS worker_enrollments(worker TEXT PRIMARY KEY REFERENCES workers(id),lease TEXT NOT NULL,checkpoint TEXT) STRICT;
+CREATE TABLE IF NOT EXISTS worker_suspensions(worker TEXT PRIMARY KEY REFERENCES workers(id),lease TEXT NOT NULL,checkpoint TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS worker_rpc_capabilities(hash TEXT PRIMARY KEY,worker TEXT NOT NULL REFERENCES workers(id),action TEXT NOT NULL,lease TEXT NOT NULL,expires INTEGER NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,tenant TEXT NOT NULL,thread TEXT NOT NULL REFERENCES threads(id),request_key TEXT NOT NULL,digest TEXT NOT NULL,content_ref TEXT NOT NULL,status TEXT NOT NULL,created INTEGER NOT NULL,UNIQUE(tenant,thread,request_key)) STRICT;
 CREATE INDEX IF NOT EXISTS message_dispatch ON messages(thread,status,created);
 CREATE INDEX IF NOT EXISTS message_history ON messages(tenant,thread);
 CREATE TABLE IF NOT EXISTS message_outputs(message TEXT PRIMARY KEY REFERENCES messages(id),content_ref TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS checkpoint_messages(message TEXT PRIMARY KEY REFERENCES messages(id),checkpoint TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS backup_receipts(id TEXT PRIMARY KEY,tenant TEXT NOT NULL,thread TEXT NOT NULL,digest TEXT NOT NULL,receipt TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS checkpoints(id TEXT PRIMARY KEY,tenant TEXT NOT NULL,thread TEXT NOT NULL REFERENCES threads(id),worker TEXT NOT NULL,generation INTEGER NOT NULL,epoch TEXT NOT NULL,digest TEXT NOT NULL,bytes INTEGER NOT NULL,created INTEGER NOT NULL,interrupted INTEGER NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS capabilities(hash TEXT PRIMARY KEY,tenant TEXT NOT NULL,thread TEXT NOT NULL,worker TEXT NOT NULL,generation INTEGER NOT NULL,epoch TEXT NOT NULL,expires INTEGER NOT NULL,purpose TEXT NOT NULL,assignment TEXT) STRICT;
@@ -150,6 +156,8 @@ export class ControlStore {
       if (existing) return this.asLease(existing);
       if (this.mode === 'phala') invariant(this.one("SELECT value FROM pool_meta WHERE key='mode'")?.value === 'active', 'POOL_DRAINING', 'The worker pool is draining.', 503);
       invariant(['suspended', 'interrupted'].includes(thread.status), 'THREAD_BUSY', 'Thread cannot be allocated.');
+      invariant(!this.one("SELECT b.worker FROM worker_bindings b JOIN workers w ON w.id=b.worker WHERE b.tenant=? AND b.thread=? AND w.status='destroy_pending'", scope.tenantId, scope.threadId), 'DESTRUCTION_PENDING', 'The previous worker must be confirmed destroyed before another allocation.', 503);
+      const checkpoint = this.latestCheckpoint(scope);
       const worker = this.mode === 'phala'
         ? this.one("SELECT w.id FROM workers w JOIN pool_entries p ON p.worker_id=w.id WHERE w.status='ready' AND w.spent=0 AND w.mode='phala' AND w.ready_until>? AND json_extract(p.record,'$.ready.imageDigest')=? AND json_extract(p.record,'$.ready.runtimeVersion')=? ORDER BY w.ready_until,w.id LIMIT 1", this.clock.now(), thread.imageDigest, thread.runtimeVersion)
         : this.one('SELECT id FROM workers WHERE status=? AND spent=0 AND mode=? AND ready_until>? ORDER BY ready_until,id LIMIT 1', 'ready', this.mode, this.clock.now());
@@ -160,6 +168,7 @@ export class ControlStore {
       this.db.prepare('UPDATE threads SET status=?,generation=?,worker=?,last_activity=? WHERE id=?').run('active', lease.generation, lease.workerId, this.clock.now(), scope.threadId);
       this.db.prepare('INSERT INTO leases(thread,tenant,worker,generation,epoch,expires) VALUES (?,?,?,?,?,?)').run(scope.threadId, scope.tenantId, lease.workerId, lease.generation, lease.epoch, lease.expiresAt);
       this.db.prepare('INSERT INTO worker_bindings(worker,tenant,thread,generation) VALUES (?,?,?,?)').run(lease.workerId, lease.tenantId, lease.threadId, lease.generation);
+      this.db.prepare('INSERT INTO worker_enrollments(worker,lease,checkpoint) VALUES (?,?,?)').run(lease.workerId, JSON.stringify(lease), checkpoint ? JSON.stringify(checkpoint) : null);
       return lease;
     });
   }
@@ -169,6 +178,63 @@ export class ControlStore {
     const row = this.one('SELECT * FROM leases WHERE thread=? AND tenant=?', lease.threadId, lease.tenantId);
     invariant(row && row.worker === lease.workerId && row.generation === lease.generation && row.epoch === lease.epoch && lease.epoch === this.authority.epoch && Number(row.expires) > this.clock.now(), 'STALE_LEASE', 'Worker lease is no longer valid.', 409);
     return thread;
+  }
+  /** Does not allocate or silently revive an expired lease. */
+  currentLease(scope: ThreadScope): Lease | undefined {
+    this.mutable(scope);
+    const row = this.one('SELECT * FROM leases WHERE thread=? AND tenant=?', scope.threadId, scope.tenantId);
+    if (!row || Number(row.expires) <= this.clock.now()) return undefined;
+    const lease = this.asLease(row); this.assertLease(lease); return lease;
+  }
+  /** Immutable assignment survives suspension/deletion; never an active authority by itself. */
+  workerEnrollment(workerId: string): WorkerEnrollmentRecord {
+    identifier(workerId);
+    const row = this.one('SELECT e.lease,e.checkpoint FROM worker_enrollments e JOIN worker_bindings b ON b.worker=e.worker WHERE e.worker=?', workerId);
+    invariant(row, 'WORKER_ENROLLMENT_MISSING', 'Worker enrollment is unavailable.', 503);
+    const lease = JSON.parse(String(row.lease)) as Lease;
+    invariant(lease.workerId === workerId && lease.epoch === this.authority.epoch && this.one('SELECT worker FROM worker_bindings WHERE worker=? AND tenant=? AND thread=? AND generation=?', workerId, lease.tenantId, lease.threadId, lease.generation), 'WORKER_ENROLLMENT_MISMATCH', 'Worker enrollment does not match the durable assignment.');
+    return { lease, ...(row.checkpoint ? { checkpoint: JSON.parse(String(row.checkpoint)) as CheckpointRef } : {}) };
+  }
+  assertWorkerBinding(lease: Lease): void {
+    const bound = this.workerEnrollment(lease.workerId).lease;
+    invariant(bound.tenantId === lease.tenantId && bound.threadId === lease.threadId && bound.generation === lease.generation && bound.epoch === lease.epoch, 'WORKER_ENROLLMENT_MISMATCH', 'Worker enrollment belongs to another assignment.', 403);
+  }
+  enrollmentCheckpoint(lease: Lease): CheckpointRef | undefined {
+    this.assertLease(lease); this.assertWorkerBinding(lease);
+    return this.workerEnrollment(lease.workerId).checkpoint;
+  }
+  workerConnection(workerId: string): { endpoint: string; evidenceRef: string; status: string } {
+    identifier(workerId);
+    const row = this.one('SELECT endpoint,evidence_ref,status FROM workers WHERE id=?', workerId);
+    invariant(row, 'WORKER_NOT_FOUND', 'Worker is unavailable.', 404);
+    return { endpoint: String(row.endpoint), evidenceRef: String(row.evidence_ref), status: String(row.status) };
+  }
+  assertCommittedTurn(lease: Lease, messageId: string, checkpoint: CheckpointRef): void {
+    identifier(messageId); const thread = this.assertLease(lease); this.assertWorkerBinding(lease);
+    const saved = this.latestCheckpoint(lease);
+    invariant(this.workerStatus(lease.workerId) === 'leased' && thread.status === 'active' && !thread.needsCheckpoint && thread.activeOperations === 0 && saved && this.sameCheckpoint(saved, checkpoint) && saved.generation === lease.generation && this.one('SELECT id FROM checkpoints WHERE id=? AND worker=? AND epoch=?', saved.id, lease.workerId, lease.epoch), 'CHECKPOINT_MISMATCH', 'Turn does not have a current committed checkpoint.');
+    invariant(this.one("SELECT m.id FROM messages m JOIN message_outputs o ON o.message=m.id JOIN checkpoint_messages c ON c.message=m.id WHERE m.id=? AND m.tenant=? AND m.thread=? AND m.status='completed' AND c.checkpoint=?", messageId, lease.tenantId, lease.threadId, checkpoint.id), 'OUTPUT_UNCOMMITTED', 'Turn does not have committed durable output.');
+  }
+  private sameCheckpoint(a: CheckpointRef, b: CheckpointRef): boolean {
+    return (['id', 'tenantId', 'threadId', 'generation', 'packageDigest', 'imageDigest', 'runtimeVersion', 'stateFormat', 'digest', 'bytes', 'createdAt', 'interrupted'] as const).every(key => a[key] === b[key]);
+  }
+  assertSuspended(lease: Lease, checkpoint: CheckpointRef): void {
+    this.assertWorkerBinding(lease); const thread = this.mutable(lease);
+    const saved = this.latestCheckpoint(lease);
+    const row = this.one('SELECT checkpoint FROM worker_suspensions WHERE worker=?', lease.workerId);
+    invariant(thread.status === 'suspended' && thread.generation === lease.generation && thread.workerId === null && thread.activeOperations === 0 && !thread.needsCheckpoint && !this.one('SELECT thread FROM leases WHERE thread=?', lease.threadId) && ['destroy_pending', 'destroyed'].includes(this.workerStatus(lease.workerId) ?? '') && saved && this.sameCheckpoint(saved, checkpoint) && row && this.sameCheckpoint(JSON.parse(String(row.checkpoint)) as CheckpointRef, checkpoint), 'SUSPENSION_UNCONFIRMED', 'Worker suspension is not authoritatively committed.');
+  }
+  suspendedWorker(scope: ThreadScope): { lease: Lease; checkpoint: CheckpointRef } | undefined {
+    const thread = this.mutable(scope);
+    if (thread.status !== 'suspended' || !thread.checkpointId) return undefined;
+    const row = this.one('SELECT s.lease,s.checkpoint FROM worker_suspensions s JOIN worker_bindings b ON b.worker=s.worker WHERE b.tenant=? AND b.thread=? AND b.generation=?', scope.tenantId, scope.threadId, thread.generation);
+    invariant(row, 'SUSPENSION_UNCONFIRMED', 'Suspended worker receipt is unavailable.', 503);
+    const result = { lease: JSON.parse(String(row.lease)) as Lease, checkpoint: JSON.parse(String(row.checkpoint)) as CheckpointRef };
+    this.assertSuspended(result.lease, result.checkpoint); return result;
+  }
+  assertDeletedWorker(lease: Lease): void {
+    this.assertWorkerBinding(lease); const thread = this.getThread(lease);
+    invariant(this.authority.contains(lease) && ['deleting', 'deleted'].includes(thread.status) && ['destroy_pending', 'destroyed'].includes(this.workerStatus(lease.workerId) ?? '') && !this.one('SELECT thread FROM leases WHERE worker=?', lease.workerId), 'DELETION_UNCONFIRMED', 'Worker has no terminal deletion authorization.');
   }
   renew(lease: Lease, ttlMs = 60_000): Lease {
     positiveInteger(ttlMs, 300_000);
@@ -225,6 +291,10 @@ export class ControlStore {
       this.db.prepare('INSERT INTO message_outputs(message,content_ref) VALUES (?,?)').run(messageId, contentRef);
     });
   }
+  assertTurnOutput(lease: Lease, messageId: string): void {
+    identifier(messageId); this.assertLease(lease);
+    invariant(this.one("SELECT m.id FROM messages m JOIN message_outputs o ON o.message=m.id WHERE m.id=? AND m.tenant=? AND m.thread=? AND m.status='inflight'", messageId, lease.tenantId, lease.threadId), 'OUTPUT_REQUIRED', 'Successful turn settlement requires durable output.');
+  }
   messagePage(scope: ThreadScope, options: { cursor?: string; limit?: number } = {}): MessagePage {
     this.mutable(scope);
     const limit = options.limit ?? 100;
@@ -267,6 +337,7 @@ export class ControlStore {
       invariant(checkpoint.tenantId === lease.tenantId && checkpoint.threadId === lease.threadId && checkpoint.generation === lease.generation && checkpoint.packageDigest === thread.packageDigest && checkpoint.runtimeVersion === thread.runtimeVersion && checkpoint.imageDigest === thread.imageDigest && checkpoint.stateFormat === thread.stateFormat, 'CHECKPOINT_MISMATCH', 'Checkpoint identity or runtime differs.');
       if (this.mode === 'phala') this.getBackupReceipt(checkpoint);
       this.db.prepare('INSERT INTO checkpoints(id,tenant,thread,worker,generation,epoch,digest,bytes,created,interrupted) VALUES (?,?,?,?,?,?,?,?,?,?)').run(checkpoint.id, lease.tenantId, lease.threadId, lease.workerId, lease.generation, lease.epoch, checkpoint.digest, checkpoint.bytes, checkpoint.createdAt, Number(checkpoint.interrupted));
+      this.db.prepare("INSERT INTO checkpoint_messages(message,checkpoint) SELECT id,? FROM messages WHERE thread=? AND status='awaiting_checkpoint'").run(checkpoint.id, lease.threadId);
       this.db.prepare("UPDATE messages SET status='completed' WHERE thread=? AND status='awaiting_checkpoint'").run(lease.threadId);
       this.db.prepare('UPDATE threads SET checkpoint=?,status=?,needs_checkpoint=0,last_activity=? WHERE id=?').run(checkpoint.id, 'active', this.clock.now(), lease.threadId);
     });
@@ -287,6 +358,8 @@ export class ControlStore {
       const saved = this.one('SELECT * FROM checkpoints WHERE id=? AND thread=? AND generation=? AND worker=?', checkpointId, lease.threadId, lease.generation, lease.workerId);
       invariant(saved && thread.checkpointId === checkpointId && thread.status === 'active' && thread.activeOperations === 0 && !thread.needsCheckpoint, 'SAVE_REQUIRED', 'A current committed checkpoint is required before suspension.');
       invariant(!this.one("SELECT id FROM messages WHERE thread=? AND status IN ('accepted','inflight','awaiting_checkpoint')", lease.threadId), 'THREAD_BUSY', 'Pending work prevents suspension.');
+      const checkpoint = this.latestCheckpoint(lease)!;
+      this.db.prepare('INSERT INTO worker_suspensions(worker,lease,checkpoint) VALUES (?,?,?)').run(lease.workerId, JSON.stringify(lease), JSON.stringify(checkpoint));
       this.db.prepare("UPDATE threads SET status='suspended',worker=NULL WHERE id=?").run(lease.threadId);
       this.db.prepare('DELETE FROM leases WHERE thread=?').run(lease.threadId);
       this.db.prepare('DELETE FROM capabilities WHERE thread=?').run(lease.threadId);
@@ -326,6 +399,33 @@ export class ControlStore {
     invariant(row && Number(row.expires) > this.clock.now(), 'UNAUTHORIZED', 'Invalid capability.', 401);
     const lease = this.asLease(row); this.assertLease(lease);
     return row.assignment ? { lease, assignmentId: String(row.assignment) } : { lease };
+  }
+  private assertWorkerRpcAction(lease: Lease, action: WorkerRpcAction): void {
+    invariant(['enroll', 'turn', 'suspend', 'cancel', 'delete'].includes(action), 'UNAUTHORIZED', 'Unknown worker operation.', 401);
+    this.assertWorkerBinding(lease);
+    if (action === 'delete') { this.assertDeletedWorker(lease); return; }
+    if (action === 'suspend' && this.getThread(lease).status === 'suspended') {
+      const checkpoint = this.latestCheckpoint(lease);
+      invariant(checkpoint, 'SUSPENSION_UNCONFIRMED', 'Suspended checkpoint is unavailable.');
+      this.assertSuspended(lease, checkpoint); return;
+    }
+    this.assertLease(lease);
+    invariant(this.workerStatus(lease.workerId) === 'leased', 'WORKER_QUARANTINED', 'Worker admission is closed.', 409);
+  }
+  /** RPC-only credentials. These never authenticate supervisor callbacks or agent gateways. */
+  issueWorkerRpcCapability(lease: Lease, action: WorkerRpcAction, ttlMs: number): string {
+    positiveInteger(ttlMs, 300_000); this.assertWorkerRpcAction(lease, action);
+    const token = randomBytes(32).toString('base64url');
+    this.db.prepare('INSERT INTO worker_rpc_capabilities(hash,worker,action,lease,expires) VALUES (?,?,?,?,?)').run(createHash('sha256').update(token).digest('hex'), lease.workerId, action, JSON.stringify(lease), this.clock.now() + ttlMs);
+    return token;
+  }
+  authenticateWorkerRpcCapability(token: string, action: WorkerRpcAction, lease: Lease): void {
+    invariant(typeof token === 'string' && token.length >= 16 && token.length <= 256, 'UNAUTHORIZED', 'Invalid worker capability.', 401);
+    const row = this.one('SELECT * FROM worker_rpc_capabilities WHERE hash=? AND action=? AND worker=?', createHash('sha256').update(token).digest('hex'), action, lease.workerId);
+    invariant(row && Number(row.expires) > this.clock.now(), 'UNAUTHORIZED', 'Invalid worker capability.', 401);
+    const expected = JSON.parse(String(row.lease)) as Lease;
+    invariant(expected.tenantId === lease.tenantId && expected.threadId === lease.threadId && expected.generation === lease.generation && expected.epoch === lease.epoch, 'UNAUTHORIZED', 'Invalid worker capability.', 401);
+    this.assertWorkerRpcAction(lease, action);
   }
   bindAssignment(scope: ThreadScope, assignmentId: string): void {
     identifier(assignmentId); this.mutable(scope);
@@ -416,6 +516,10 @@ export class ControlStore {
       invariant(this.authority.contains(scope) && thread.status === 'deleting', 'DELETE_NOT_STARTED', 'Deletion is not pending.');
       invariant(!this.one("SELECT w.id FROM worker_bindings b JOIN workers w ON w.id=b.worker WHERE b.tenant=? AND b.thread=? AND w.status!='destroyed'", scope.tenantId, scope.threadId), 'DELETE_PENDING', 'Worker destruction is not confirmed.');
       // Caller must remove and verify all live/backup content before this metadata-only completion.
+      this.db.prepare('DELETE FROM worker_suspensions WHERE worker IN (SELECT worker FROM worker_bindings WHERE tenant=? AND thread=?)').run(scope.tenantId, scope.threadId);
+      this.db.prepare('UPDATE worker_enrollments SET checkpoint=NULL WHERE worker IN (SELECT worker FROM worker_bindings WHERE tenant=? AND thread=?)').run(scope.tenantId, scope.threadId);
+      this.db.prepare('DELETE FROM worker_rpc_capabilities WHERE worker IN (SELECT worker FROM worker_bindings WHERE tenant=? AND thread=?)').run(scope.tenantId, scope.threadId);
+      this.db.prepare('DELETE FROM checkpoint_messages WHERE message IN (SELECT id FROM messages WHERE thread=?)').run(scope.threadId);
       this.db.prepare('DELETE FROM message_outputs WHERE message IN (SELECT id FROM messages WHERE thread=?)').run(scope.threadId);
       this.db.prepare('DELETE FROM messages WHERE thread=?').run(scope.threadId);
       this.db.prepare('DELETE FROM checkpoints WHERE thread=?').run(scope.threadId);

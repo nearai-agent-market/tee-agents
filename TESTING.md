@@ -38,6 +38,15 @@ The script sends authenticated HTTP deployment and message requests, checks outp
 
 `prepare-runtime.sh` checks both the npm archive integrity and extracted OpenCode binary SHA256. The runtime base image is digest-pinned; OS dependency downloads can change the resulting image digest. Production approval must pin the final built image and measured release, not rely on the tag.
 
+## Actual cross-service integration
+
+```bash
+node tests/services/platform.integration.ts \
+  "$(docker image inspect --format '{{.Id}}' tee-agents-runtime:local)"
+```
+
+This exercises the assembled control and guest services over real TLS/mTLS, source and checkpoint HTTP transfers, SQLite, Docker/OpenCode and actual restic. Two threads run concurrently and one continues on a fresh worker with prior conversation and files. Only attestation, inference and the cloud provider are synthetic. See [service composition](docs/engineering/service-composition.md) for boundaries and limits. It creates and cleans up only its own local fixtures; it makes no cloud call and cannot establish live TEE, network isolation or 50-session readiness.
+
 ## Actual browser MCP integration
 
 ```bash

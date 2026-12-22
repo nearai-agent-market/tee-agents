@@ -50,15 +50,20 @@ export function validatePolicy(input: unknown): InferencePolicy {
   }
   requireInference(object(input.limits), 'INFERENCE_POLICY');
   const l = input.limits;
+  const maxConcurrentRequests = l.maxConcurrentRequests === undefined ? 1 : l.maxConcurrentRequests;
+  requireInference(Number.isSafeInteger(maxConcurrentRequests) && Number(maxConcurrentRequests) >= 1 && Number(maxConcurrentRequests) <= 50, 'INFERENCE_POLICY');
   const positive = ['requestBytes', 'responseBytes', 'maxOutputTokens', 'maxTotalTokens', 'queueTimeoutMs', 'operationTimeoutMs', 'receiptTimeoutMs', 'receiptAttempts'];
   for (const key of positive) requireInference(Number.isSafeInteger(l[key]) && Number(l[key]) > 0, 'INFERENCE_POLICY');
   for (const key of ['queueDepth', 'receiptRetryDelayMs']) requireInference(Number.isSafeInteger(l[key]) && Number(l[key]) >= 0, 'INFERENCE_POLICY');
   requireInference(Number(l.queueDepth) <= 64 && Number(l.receiptAttempts) <= 3, 'INFERENCE_POLICY');
   requireInference(Number(l.requestBytes) <= 16 * 1024 * 1024 && Number(l.responseBytes) <= 16 * 1024 * 1024, 'INFERENCE_POLICY');
+  // Bounds concurrently buffered decrypted responses. SDK allocations, copies and
+  // queued inputs still require the deployment's independent process memory limit.
+  requireInference(Number(maxConcurrentRequests) * Number(l.responseBytes) <= 256 * 1024 * 1024, 'INFERENCE_POLICY');
   requireInference(Number(l.maxOutputTokens) <= Number(l.maxTotalTokens), 'INFERENCE_POLICY');
   requireInference(Number(l.operationTimeoutMs) <= 30 * 60_000 && Number(l.queueTimeoutMs) <= Number(l.operationTimeoutMs), 'INFERENCE_POLICY');
   requireInference(Number(l.receiptTimeoutMs) <= Number(l.operationTimeoutMs) && Number(l.receiptRetryDelayMs) <= Number(l.receiptTimeoutMs), 'INFERENCE_POLICY');
-  return structuredClone(input) as unknown as InferencePolicy;
+  return structuredClone({ ...input, limits: { ...l, maxConcurrentRequests } }) as unknown as InferencePolicy;
 }
 
 /** Compares already authenticated measurements; the SDK remains the verifier. */

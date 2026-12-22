@@ -66,7 +66,7 @@ async function fixture(options: { invalidEvidence?: boolean; mutateCheckpoint?: 
     assertSuspended: async (_lease: Lease, ref: CheckpointRef) => { invariant(suspended && ref.id === checkpoint.id, 'SUSPEND_REQUIRED', 'Suspension is not committed.'); },
     assertDeleted: async () => { invariant(deleted, 'DELETE_NOT_STARTED', 'Deletion is not committed.'); },
   };
-  return { requests, clientOptions, controller, get issued() { return issued; }, revoke() { active = false; }, tombstone() { deleted = true; active = false; }, async close() { for (const server of [target, verifier]) { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); } } };
+  return { requests, clientOptions, controller, get issued() { return issued; }, invalidateEvidence() { options.invalidEvidence = true; }, revoke() { active = false; }, tombstone() { deleted = true; active = false; }, async close() { for (const server of [target, verifier]) { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); } } };
 }
 
 test('real verified TLS preflight precedes capability issuance and prompt transmission', async () => {
@@ -105,13 +105,29 @@ test('remote checkpoint scope and deployment pins are checked before output is r
   finally { await f.close(); }
 });
 
-test('identity expiry and bounded requests fail without transmitting a prompt', async () => {
-  const f = await fixture({ lifetime: 10 });
+test('bounded requests fail before I/O and expired identity is reattested before another prompt', async () => {
+  const f = await fixture({ lifetime: 100 });
   try {
     const client = await RemoteWorkerClient.connect({ ...f.clientOptions, maxRequestBytes: 512 });
     await assert.rejects(client.turn('large', 'x'.repeat(1024)), { code: 'RPC_REQUEST_LIMIT' });
-    await sleep(20); await assert.rejects(client.turn('expired', 'prompt'), { code: 'IDENTITY_EXPIRED' });
-    assert.equal(f.requests.length, 1); client.close();
+    assert.equal(f.requests.length, 1);
+    await sleep(120); assert.equal((await client.turn('renewed', 'prompt')).status, 'completed');
+    assert.equal(f.requests.length, 3); assert.ok(f.requests[1]!.path.startsWith('/v1/attestation'));
+    assert.equal(f.requests[1]!.body, ''); assert.equal(f.requests[1]!.auth, undefined);
+    assert.equal(f.issued, 1); client.close();
+    await assert.rejects(client.turn('closed', 'prompt'), { code: 'RPC_CLOSED' });
+  } finally { await f.close(); }
+});
+
+test('failed identity renewal prevents a fresh capability or prompt and does not retry the operation', async () => {
+  const f = await fixture({ lifetime: 100 });
+  try {
+    const client = await RemoteWorkerClient.connect(f.clientOptions);
+    f.invalidateEvidence(); await sleep(120);
+    await assert.rejects(client.turn('message', 'must remain private'), { code: 'ATTESTATION_REJECTED' });
+    assert.equal(f.issued, 0); assert.equal(f.requests.length, 2);
+    assert.ok(f.requests.every(request => request.body === '' && request.auth === undefined));
+    client.close();
   } finally { await f.close(); }
 });
 

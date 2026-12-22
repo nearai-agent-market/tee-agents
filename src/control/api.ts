@@ -1,4 +1,4 @@
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import { createHash } from 'node:crypto';
 import type { ThreadScope } from '../core/contracts.ts';
 import { invariant, publicError } from '../core/errors.ts';
@@ -11,6 +11,8 @@ export interface ApiServices {
   store: ControlStore;
   auth: TenantAuthenticator;
   content: ThreadContentStore;
+  /** Shared with trusted worker output persistence; never held while awaiting worker RPC. */
+  locks?: ThreadLocks;
   /** Explicit optional adapters: missing functionality returns unavailable, never fake success. */
   deploy?: (tenantId: string, bundle: unknown) => Promise<unknown>;
   resume?: (scope: ThreadScope) => Promise<unknown>;
@@ -43,9 +45,9 @@ export const MAX_HISTORY_RESPONSE_BYTES = 8 * 1024 * 1024;
 function fields(body: Record<string, unknown>, allowed: string[]): void {
   invariant(Object.keys(body).every(key => allowed.includes(key)), 'UNKNOWN_FIELD', 'Unsupported request field.', 400);
 }
-export function createControlServer(services: ApiServices): Server {
-  const locks = new ThreadLocks();
-  const server = createServer((request, response) => {
+export function createControlHandler(services: ApiServices): RequestListener {
+  const locks = services.locks ?? new ThreadLocks();
+  return (request, response) => {
     void (async () => {
       const url = new URL(request.url ?? '/', 'http://control.invalid');
       if (request.method === 'GET' && url.pathname === '/healthz') return send(response, 200, { status: 'ok', mode: services.store.mode });
@@ -123,22 +125,31 @@ export function createControlServer(services: ApiServices): Server {
         return send(response, 200, await services.readArtifacts(scope));
       }
       if (request.method === 'DELETE' && !match[2]) {
-        const result = await locks.run(scope, async () => {
+        const deletion = await locks.run(scope, async () => {
           const current = services.store.getThread(scope);
-          if (current.status === 'deleted') return current;
+          if (current.status === 'deleted') return { complete: true, workerId: current.workerId };
           const { workerId } = services.store.beginDeletion(scope);
-          if (services.removeContent) {
-            await services.removeContent(scope, workerId);
+          return { complete: false, workerId };
+        });
+        if (!deletion.complete && services.removeContent) {
+          // Tombstone fences new writes; release admission lock before a remote
+          // stop waits for an in-flight output callback to observe that fence.
+          await services.removeContent(scope, deletion.workerId);
+          await locks.run(scope, async () => {
+            if (services.store.getThread(scope).status === 'deleted') return;
             await services.content.removeThread(scope);
             services.store.completeDeletion(scope);
-          }
-          return services.store.getThread(scope);
-        });
+          });
+        }
+        const result = services.store.getThread(scope);
         return send(response, result.status === 'deleted' ? 200 : 202, result);
       }
       invariant(false, 'NOT_FOUND', 'Route not found.', 404);
     })().catch(error => { const result = publicError(error); if (!response.headersSent) send(response, result.status, { error: { code: result.code, message: result.message } }); else response.destroy(); });
-  });
+  };
+}
+export function createControlServer(services: ApiServices): Server {
+  const server = createServer(createControlHandler(services));
   server.requestTimeout = 30_000; server.headersTimeout = 10_000; server.maxHeadersCount = 32;
   return server;
 }

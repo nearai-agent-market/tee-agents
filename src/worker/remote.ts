@@ -22,7 +22,9 @@ export interface RemoteWorkerOptions {
 /** Verified control-to-worker RPC. No local-path substitution for remote snapshots is provided. */
 export class RemoteWorkerClient {
   private readonly options: RemoteWorkerOptions;
-  private readonly destination: VerifiedDestination;
+  private destination: VerifiedDestination;
+  private connecting: Promise<VerifiedDestination> | undefined;
+  private closed = false;
   private readonly limit: number;
   private readonly terminalOnly: boolean;
   private constructor(options: RemoteWorkerOptions, destination: VerifiedDestination, terminalOnly: boolean) {
@@ -54,17 +56,34 @@ export class RemoteWorkerClient {
     return new RemoteWorkerClient(options, destination, terminalOnly);
   }
   get identity() { return this.destination.identity; }
+  private async verified(): Promise<VerifiedDestination> {
+    invariant(!this.closed, 'RPC_CLOSED', 'The remote worker connection is closed.', 503);
+    const operationWindow = Math.max(1000, Math.min(this.options.connection.requestTimeoutMs ?? 30_000, this.options.connection.identityLifetimeMs ?? 60_000) - 1000);
+    if (Date.now() >= this.destination.validUntil - operationWindow) {
+      this.connecting ??= connectVerifiedDestination({ ...this.options.connection, maxResponseBytes: this.options.connection.maxResponseBytes ?? 4 * 1024 * 1024 });
+      const pending = this.connecting;
+      try {
+        const destination = await pending;
+        if (this.closed) { destination.close(); throw new PlatformError('RPC_CLOSED', 'The remote worker connection is closed.', 503); }
+        if (this.destination !== destination) { this.destination.close(); this.destination = destination; }
+      } finally { if (this.connecting === pending) this.connecting = undefined; }
+    }
+    return this.destination;
+  }
   private async request(action: WorkerRpcAction, fields: Record<string, unknown>, deletion = false): Promise<WorkerRpcResult> {
     invariant(!this.terminalOnly || action === 'delete', 'THREAD_DELETED', 'Terminal connections permit deletion only.', 410);
     if (deletion) await this.options.assertDeleted(this.options.lease);
     else { this.options.guard.signal.throwIfAborted(); await this.options.guard.assertActive(); }
     const encoded = JSON.stringify({ ...fields, lease: this.options.lease });
     invariant(Buffer.byteLength(encoded) <= this.limit, 'RPC_REQUEST_LIMIT', 'Worker request exceeds its limit.', 413);
+    const destination = await this.verified();
+    if (deletion) await this.options.assertDeleted(this.options.lease);
+    else { this.options.guard.signal.throwIfAborted(); await this.options.guard.assertActive(); }
     const token = await this.options.authorization(action, this.options.lease);
     invariant(token.length >= 16 && token.length <= 4096 && !/[\r\n]/.test(token), 'UNAUTHORIZED', 'A scoped controller capability is required.', 401);
     if (deletion) await this.options.assertDeleted(this.options.lease);
     else { this.options.guard.signal.throwIfAborted(); await this.options.guard.assertActive(); }
-    const response = await this.destination.request(`/v1/worker/${action}`, {
+    const response = await destination.request(`/v1/worker/${action}`, {
       method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: encoded,
       ...(!deletion ? { signal: this.options.guard.signal } : {}),
     });
@@ -95,5 +114,5 @@ export class RemoteWorkerClient {
   suspend(operationId: string): Promise<WorkerRpcResult> { identifier(operationId); return this.request('suspend', { operationId }); }
   cancel(operationId: string): Promise<WorkerRpcResult> { identifier(operationId); return this.request('cancel', { operationId }); }
   delete(operationId: string): Promise<WorkerRpcResult> { identifier(operationId); return this.request('delete', { operationId }, true); }
-  close(): void { this.destination.close(); }
+  close(): void { this.closed = true; this.destination.close(); }
 }

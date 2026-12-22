@@ -11,7 +11,9 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "node --test --test-timeout=30000 tests/**/*.test.ts",
     "start": "node src/control/server.ts",
-    "cli": "node src/cli/main.ts"
+    "start:worker": "node src/services/worker-main.ts",
+    "cli": "node src/cli/main.ts",
+    "start:control": "node src/services/control-main.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.3",

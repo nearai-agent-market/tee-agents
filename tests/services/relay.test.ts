@@ -1,0 +1,166 @@
+import test, { after, before, type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { X509Certificate } from 'node:crypto';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import http from 'node:http';
+import https from 'node:https';
+import { setTimeout as sleep } from 'node:timers/promises';
+import type { AddressInfo } from 'node:net';
+import type { Lease } from '../../src/core/contracts.ts';
+import { invariant } from '../../src/core/errors.ts';
+import { channelReportData, type AttestationPolicy } from '../../src/providers/attestation.ts';
+import { createGuestRelay } from '../../src/services/relay.ts';
+
+// Real local HTTP -> verified TLS transport, with a synthetic verifier verdict only.
+// No live Phala, inference, Market service or account credential is used.
+const policy: AttestationPolicy = { releases: [{ appId: 'aa'.repeat(20), composeHash: 'bb'.repeat(32), osImageHash: 'cc'.repeat(32), keyProviderId: 'dd'.repeat(32), minimumAppEpoch: 1 }], expectedInstanceId: 'ee'.repeat(20), allowedAdvisoryIds: [] };
+const lease: Lease = { tenantId: 'tenant', threadId: 'thread', workerId: 'worker', generation: 1, epoch: 'epoch', expiresAt: Date.now() + 300_000 };
+const capabilities = { inference: 'synthetic-guest-inference-capability', market: 'synthetic-guest-market-capability' };
+let temporary: string, cert: Buffer, key: Buffer;
+before(async () => {
+  temporary = await mkdtemp(join(tmpdir(), 'tee-relay-tls-'));
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', join(temporary, 'synthetic.key'), '-out', join(temporary, 'synthetic.pem')], { stdio: 'ignore' });
+  [cert, key] = await Promise.all(['synthetic.pem', 'synthetic.key'].map(file => readFile(join(temporary, file)))) as [Buffer, Buffer];
+});
+after(async () => { await rm(temporary, { recursive: true, force: true }); });
+async function listen(server: http.Server | https.Server): Promise<string> {
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  return `${server instanceof https.Server ? 'https' : 'http'}://127.0.0.1:${(server.address() as AddressInfo).port}`;
+}
+function deferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+async function fixture(t: TestContext, options: {
+  invalidEvidence?: boolean; dropMarket?: boolean; maxRequestBytes?: number; maxResponseBytes?: number; maxConcurrent?: number; timeoutMs?: number;
+  beforeReply?: () => Promise<void>; beforeEvidence?: () => Promise<void>; reply?: string; capability?: () => Promise<string>;
+} = {}) {
+  const spki = new X509Certificate(cert).publicKey.export({ type: 'spki', format: 'der' });
+  const requests: { path: string; headers: http.IncomingHttpHeaders; body: string }[] = [], events: string[] = [];
+  const reached = deferred(), evidenceReached = deferred(), capabilityReached = deferred(); let alive = true; const controller = new AbortController();
+  const target = https.createServer({ cert, key }, async (request, response) => {
+    let body = ''; for await (const chunk of request) body += String(chunk);
+    requests.push({ path: request.url!, headers: request.headers, body });
+    const url = new URL(request.url!, 'https://synthetic.invalid');
+    if (url.pathname === '/v1/attestation') {
+      events.push('evidence'); evidenceReached.resolve(); await options.beforeEvidence?.();
+      const report = channelReportData(Buffer.from(url.searchParams.get('nonce')!, 'hex'), spki);
+      const verdict = { is_valid: !options.invalidEvidence, details: { quote_verified: true, event_log_verified: true, os_image_hash_verified: true, os_image_is_dev: false, tee_variant: 'dstack-tdx', report_data: report.toString('hex'), tcb_status: 'UpToDate', advisory_ids: [], app_epoch: 1, key_provider: { name: 'kms', id: 'dd'.repeat(32) }, app_info: { app_id: 'aa'.repeat(20), instance_id: 'ee'.repeat(20), compose_hash: 'bb'.repeat(32), os_image_hash: 'cc'.repeat(32) } } };
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ attestation: Buffer.from(JSON.stringify(verdict)).toString('hex') })); return;
+    }
+    events.push('protected'); reached.resolve();
+    if (options.dropMarket && url.pathname === '/mcp') { response.destroy(); return; }
+    await options.beforeReply?.();
+    response.writeHead(200, { 'content-type': 'application/json', 'x-upstream-private': 'must-not-forward' }).end(options.reply ?? '{"result":"synthetic private output"}');
+  });
+  const verifier = http.createServer(async (request, response) => {
+    let body = ''; for await (const chunk of request) body += String(chunk);
+    response.writeHead(200, { 'content-type': 'application/json' }).end(Buffer.from((JSON.parse(body) as { attestation: string }).attestation, 'hex'));
+  });
+  const origin = await listen(target), verifierOrigin = await listen(verifier);
+  let issued = 0;
+  const relay = createGuestRelay({ connection: { origin, verifierOrigin, policy, ca: cert }, lease, capabilities,
+    guard: { signal: controller.signal, assertActive: async () => { invariant(alive, 'STALE_LEASE', 'Lease is no longer active.'); } },
+    gatewayCapability: async (actual, purpose) => { assert.deepEqual(actual, lease); issued++; events.push(`capability:${purpose}`); capabilityReached.resolve(); return options.capability ? options.capability() : `synthetic-upstream-capability-${issued}`; },
+    ...(options.maxRequestBytes === undefined ? {} : { maxRequestBytes: options.maxRequestBytes }), ...(options.maxResponseBytes === undefined ? {} : { maxResponseBytes: options.maxResponseBytes }),
+    ...(options.maxConcurrent === undefined ? {} : { maxConcurrent: options.maxConcurrent }), ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+  });
+  const local = await listen(relay.server);
+  t.after(async () => {
+    await relay.close();
+    for (const server of [target, verifier]) { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
+  });
+  async function send(path = '/v1/chat/completions', input: { method?: string; body?: string; headers?: Record<string, string>; token?: string } = {}) {
+    return new Promise<{ status: number; body: string; headers: http.IncomingHttpHeaders }>((resolve, reject) => {
+      const request = http.request(`${local}${path}`, { method: input.method ?? 'POST', headers: { authorization: `Bearer ${input.token ?? capabilities.inference}`, 'content-type': 'application/json', ...input.headers } }, response => {
+        let body = ''; response.on('data', chunk => { body += String(chunk); }); response.on('end', () => resolve({ status: response.statusCode!, body, headers: response.headers })); response.on('error', reject);
+      });
+      request.on('error', reject); request.end(input.body ?? '{"message":"synthetic private input"}');
+    });
+  }
+  return { local, send, requests, events, reached: reached.promise, evidenceReached: evidenceReached.promise, capabilityReached: capabilityReached.promise, controller, relay, revoke: () => { alive = false; }, get issued() { return issued; } };
+}
+
+test('relay serves fixed routes only and obtains a fresh scoped capability after verified preflight', async t => {
+  const f = await fixture(t);
+  for (const route of ['/v1/worker-authority/gateway-capability', '/v1/worker/delete', '/mcp?url=https://other.invalid', '//other.invalid/path']) assert.equal((await f.send(route)).status, 404);
+  assert.equal((await f.send('/mcp')).status, 401);
+  assert.equal((await f.send('/v1/chat/completions', { method: 'GET', body: '' })).status, 405);
+  assert.equal((await f.send('/v1/chat/completions', { headers: { origin: 'https://other.invalid' } })).status, 400);
+  assert.equal(f.requests.length, 0); assert.equal(f.issued, 0);
+  const first = await f.send('/v1/chat/completions', { headers: { 'x-upstream-url': 'https://other.invalid', 'x-worker-id': 'other-worker' } });
+  assert.equal(first.status, 200); assert.equal(first.headers['x-upstream-private'], undefined);
+  assert.equal((await f.send('/mcp', { token: capabilities.market, headers: { 'mcp-protocol-version': '2025-06-18' } })).status, 200);
+  assert.deepEqual(f.events, ['evidence', 'capability:inference', 'protected', 'evidence', 'capability:market', 'protected']);
+  const preflights = f.requests.filter(request => request.path.startsWith('/v1/attestation'));
+  assert(preflights.every(request => request.body === '' && request.headers.authorization === undefined));
+  const protectedRequests = f.requests.filter(request => !request.path.startsWith('/v1/attestation'));
+  assert.deepEqual(protectedRequests.map(request => request.headers.authorization), ['Bearer synthetic-upstream-capability-1', 'Bearer synthetic-upstream-capability-2']);
+  assert(protectedRequests.every(request => request.headers['x-upstream-url'] === undefined && request.headers['x-worker-id'] === undefined));
+  assert.equal(protectedRequests[1]!.headers['mcp-protocol-version'], '2025-06-18');
+});
+test('invalid evidence never obtains a capability or sends private request bytes', async t => {
+  const f = await fixture(t, { invalidEvidence: true });
+  const result = await f.send(); assert.equal(JSON.parse(result.body).error.code, 'ATTESTATION_REJECTED');
+  assert.equal(f.issued, 0); assert.equal(f.requests.length, 1); assert.equal(f.requests[0]!.body, '');
+});
+test('final lease revocation suppresses an otherwise valid upstream response', async t => {
+  let revoke = () => {};
+  const f = await fixture(t, { beforeReply: async () => revoke() }); revoke = f.revoke;
+  const result = await f.send(); assert.equal(JSON.parse(result.body).error.code, 'STALE_LEASE');
+  assert.equal(result.body.includes('synthetic private output'), false); assert.equal(f.issued, 1);
+});
+test('unknown Market acknowledgement is never retried and unexpected errors are sanitized', async t => {
+  const f = await fixture(t, { dropMarket: true });
+  const result = await f.send('/mcp', { token: capabilities.market }); assert.equal(result.status, 500);
+  assert.equal(f.requests.filter(request => request.path === '/mcp').length, 1); assert.equal(f.issued, 1);
+  const failed = await fixture(t, { capability: async () => { throw new Error('synthetic private account detail'); } });
+  assert.equal((await failed.send()).body.includes('private account detail'), false);
+  assert.equal(failed.requests.filter(request => request.path === '/v1/chat/completions').length, 0);
+});
+test('request and response byte limits fail closed without leaking oversized output', async t => {
+  const small = await fixture(t, { maxRequestBytes: 64 });
+  assert.equal((await small.send('/v1/chat/completions', { body: 'x'.repeat(128) })).status, 413);
+  assert.equal(small.issued, 0);
+  const large = await fixture(t, { maxResponseBytes: 64, reply: JSON.stringify({ result: 'synthetic private output'.repeat(20) }) });
+  const response = await large.send(); assert.equal(response.status, 413); assert.equal(response.body.includes('synthetic private output'), false);
+});
+test('concurrency admission rejects excess work and cancellation prevents response release', async t => {
+  const release = deferred(), f = await fixture(t, { maxConcurrent: 1, beforeReply: () => release.promise });
+  const running = f.send(); await f.reached;
+  assert.equal((await f.send()).status, 503); assert.equal(f.issued, 1);
+  f.controller.abort(new Error('synthetic cancellation'));
+  const cancelled = await running; assert.equal(cancelled.body.includes('synthetic private output'), false);
+  release.resolve();
+});
+test('a slow partial request cannot keep its slot beyond the relay deadline', async t => {
+  const f = await fixture(t, { maxConcurrent: 1, timeoutMs: 100 });
+  let request!: http.ClientRequest;
+  const done = new Promise<string>(resolve => {
+    request = http.request(`${f.local}/v1/chat/completions`, { method: 'POST', headers: { authorization: `Bearer ${capabilities.inference}`, 'content-type': 'application/json', 'content-length': '100' } }, response => { response.resume(); response.on('end', () => resolve('response')); });
+    request.on('error', () => resolve('closed')); request.write('{');
+  });
+  const outcome = await Promise.race([done, sleep(750).then(() => 'timeout')]); request.destroy();
+  assert.notEqual(outcome, 'timeout', 'a stalled body must be interrupted by its deadline');
+  assert.equal(f.issued, 0);
+});
+test('cancellation interrupts evidence preflight before requesting upstream authority', async t => {
+  const release = deferred(), f = await fixture(t, { beforeEvidence: () => release.promise });
+  const running = f.send(); await f.evidenceReached; f.controller.abort();
+  const result = await Promise.race([running, sleep(750).then(() => undefined)]);
+  release.resolve(); assert(result, 'cancelled evidence preflight must settle promptly');
+  assert.equal(f.issued, 0); assert.equal(f.requests.filter(request => request.path === '/v1/chat/completions').length, 0);
+});
+test('late capability acknowledgement cannot forward a cancelled request', async t => {
+  const release = deferred<string>(), f = await fixture(t, { capability: () => release.promise });
+  const running = f.send(); await f.capabilityReached; f.controller.abort();
+  const result = await Promise.race([running, sleep(750).then(() => undefined)]);
+  assert(result, 'cancelled capability request must settle promptly');
+  assert.equal(JSON.parse(result.body).error.code, 'RELAY_CANCELLED');
+  release.resolve('synthetic-late-upstream-capability'); await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(f.requests.filter(request => request.path === '/v1/chat/completions').length, 0);
+});
