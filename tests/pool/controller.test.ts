@@ -133,6 +133,75 @@ test('drain persists admission stop, waits for started calls, and leaves workers
   await pool.close(); inventory.close();
 });
 
+test('unused retirement waits for a started create, queues deletion and never refills the drained pool', async () => {
+  const inventory = new TestInventory(); const started = deferred<void>(); const finish = deferred<void>();
+  const cloud = provider({ async provision() { started.resolve(); await finish.promise; return { workerId: 'cvm-unused' }; } });
+  const pool = controller(inventory, cloud, { desiredReady: 1 }); const ticking = pool.tick(); await started.promise;
+  let settled = false; const retirement = pool.drainAndRetireUnused().then(result => { settled = true; return result; });
+  await sleep(5); assert.equal((await inventory.snapshot()).mode, 'draining'); assert.equal(settled, false);
+  finish.resolve(); await ticking;
+  const result = await retirement; assert.equal(result.queued.length, 1); assert.deepEqual(result.unresolved, []);
+  assert.equal(cloud.deletes.length, 0); assert.equal(inventory.get(result.queued[0]!)?.state, 'destroy_pending');
+  assert.deepEqual(await pool.drainAndRetireUnused(), result);
+  const after = await pool.tick(); assert.equal(after.live, 0); assert.equal(after.mode, 'draining');
+  assert.deepEqual(cloud.deletes, ['cvm-unused']);
+  await pool.tick(); assert.equal((await inventory.snapshot()).entries.length, 1);
+  await pool.close(); inventory.close();
+});
+
+test('unused retirement reports unknown and quarantined intents and preserves assigned and foreign workers', async () => {
+  const inventory = new TestInventory(); const cloud = provider();
+  inventory.put(entry('unused', { state: 'booting', workerId: 'cvm-unused' }));
+  inventory.put(entry('unknown', { attempts: { provision: 1, readiness: 0, destroy: 0 } }));
+  inventory.put(entry('quarantined', { state: 'quarantined', workerId: 'cvm-quarantined' }));
+  inventory.put(entry('assigned', { state: 'leased', workerId: 'cvm-assigned', everAssigned: true }));
+  inventory.put(entry('foreign', { state: 'booting', workerId: 'cvm-foreign', releaseId: 'foreign-release' }));
+  inventory.put(entry('external', { state: 'booting', workerId: 'cvm-external', role: 'unmanaged' }));
+  const pool = controller(inventory, cloud);
+  const result = await pool.drainAndRetireUnused();
+  assert.deepEqual(result.queued, ['unused']); assert.deepEqual([...result.unresolved].sort(), ['quarantined', 'unknown']);
+  await pool.tick(); assert.deepEqual(cloud.deletes, ['cvm-unused']); assert.equal(cloud.creates.length, 0);
+  assert.equal(inventory.get('assigned')?.state, 'leased'); assert.equal(inventory.get('foreign')?.state, 'booting');
+  assert.equal(inventory.get('external')?.state, 'booting'); assert.equal(inventory.get('unknown')?.state, 'provisioning');
+  await pool.close(); inventory.close();
+});
+
+test('unused deletion authorization cannot apply to an assigned worker or a different create identity', async () => {
+  const inventory = new TestInventory(); const cloud = provider();
+  for (const id of ['assigned', 'wrong-request', 'wrong-release']) inventory.put(entry(id, {
+    state: 'destroy_pending', workerId: 'cvm-' + id, everAssigned: id === 'assigned',
+    destroyAuthorization: { kind: 'never_assigned', requestId: id === 'wrong-request' ? 'unrelated' : 'request-' + id, releaseId: id === 'wrong-release' ? 'unrelated' : release.id },
+  }));
+  const pool = controller(inventory, cloud, { desiredReady: 0, maxDestroyConcurrency: 3 });
+  await pool.tick(); assert.deepEqual(cloud.deletes, []);
+  for (const id of ['assigned', 'wrong-request', 'wrong-release']) assert.equal(inventory.get(id)?.state, 'quarantined');
+  await pool.close(); inventory.close();
+});
+
+test('draining an uncertain create preserves its intent without retrying or claiming retirement', async () => {
+  const inventory = new TestInventory(); const started = deferred<void>(); const finish = deferred<void>(); let calls = 0;
+  const cloud = provider({ async provision() { calls++; started.resolve(); await finish.promise; throw new Error('unknown cloud outcome'); } });
+  const pool = controller(inventory, cloud, { desiredReady: 1 }); const ticking = pool.tick(); await started.promise;
+  const retiring = pool.drainAndRetireUnused(); finish.resolve(); await ticking;
+  const result = await retiring; assert.deepEqual(result.queued, []); assert.equal(result.unresolved.length, 1);
+  const saved = inventory.get(result.unresolved[0]!)!; assert.equal(saved.state, 'provisioning'); assert.equal(saved.workerId, undefined);
+  await pool.tick(); assert.equal(calls, 1); assert.deepEqual(cloud.deletes, []);
+  await pool.close(); inventory.close();
+});
+
+test('retired unused worker remains pending and consumes capacity after deletion cannot be confirmed', async () => {
+  const inventory = new TestInventory(); let deletes = 0;
+  inventory.put(entry('unused', { state: 'booting', workerId: 'cvm-unused' }));
+  const cloud = provider({ async destroy() { deletes++; throw new Error('cloud unavailable'); } });
+  const pool = controller(inventory, cloud, { maxLive: 1, desiredReady: 1, maxDestroyAttempts: 1 });
+  await pool.drainAndRetireUnused(); const after = await pool.tick();
+  assert.equal(after.live, 1); assert.equal(after.capacity, 'exhausted'); assert.equal(inventory.get('unused')?.state, 'destroy_pending');
+  assert.equal(inventory.get('unused')?.destroyAuthorization?.kind, 'never_assigned');
+  assert.equal(inventory.get('unused')?.nextAttemptAt, Number.MAX_SAFE_INTEGER);
+  await pool.tick(); assert.equal(deletes, 1); assert.equal(cloud.creates.length, 0);
+  await pool.close(); inventory.close();
+});
+
 test('only explicit checkpoint or terminal deletion permits destroy; quarantined and active workers survive', async () => {
   const inventory = new TestInventory(); const cloud = provider();
   inventory.put(entry('checkpoint', { state: 'destroy_pending', workerId: 'cvm-checkpoint', everAssigned: true, destroyAuthorization: { kind: 'checkpoint_committed', threadId: 'thread-1', checkpointId: 'checkpoint-1', generation: 1 } }));

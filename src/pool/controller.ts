@@ -34,6 +34,12 @@ export interface PoolTickResult {
   capacity: 'available' | 'exhausted' | 'unknown';
   events: readonly PoolEvent[];
 }
+export interface PoolRetirementResult {
+  /** Durable deletion intents; cloud deletion still requires subsequent ticks and confirmation. */
+  queued: readonly string[];
+  /** Unknown, quarantined or raced unused entries that remain retained for reconciliation. */
+  unresolved: readonly string[];
+}
 function config(input: PoolConfig, readiness: ReadinessOptions): ResolvedConfig {
   positiveInteger(input.maxLive, 1000);
   invariant(Number.isSafeInteger(input.desiredReady) && input.desiredReady >= 0 && input.desiredReady <= input.maxLive, 'POOL_CONFIG_INVALID', 'Ready reserve must fit the total CVM capacity.');
@@ -72,6 +78,10 @@ function deletionAuthorized(entry: PoolEntry): boolean {
   const authorization = entry.destroyAuthorization;
   if (!authorization) return false;
   try {
+    if (authorization.kind === 'never_assigned') {
+      identifier(authorization.requestId); identifier(authorization.releaseId);
+      return !entry.everAssigned && entry.role === 'worker' && authorization.requestId === entry.requestId && authorization.releaseId === entry.releaseId;
+    }
     if (authorization.kind === 'terminal_delete') { identifier(authorization.tombstoneId); return true; }
     if (authorization.kind === 'checkpoint_committed') {
       identifier(authorization.threadId); identifier(authorization.checkpointId);
@@ -128,6 +138,20 @@ export class WarmPoolController {
     this.#draining = true;
     await this.#inventory.setMode('draining');
     await this.#running;
+  }
+  /** Fence new work, await in-flight calls, then authorize retirement of this release's unused workers. */
+  async drainAndRetireUnused(): Promise<PoolRetirementResult> {
+    invariant(!this.#closed, 'POOL_CLOSED', 'The pool controller is closed.');
+    await this.drain();
+    invariant(!this.#closed, 'POOL_CLOSED', 'The pool controller is closed.');
+    const queued: string[] = []; const unresolved: string[] = [];
+    const snapshot = await this.#snapshot();
+    for (const entry of snapshot.entries.filter(row => this.#owned(row) && !row.everAssigned && row.state !== 'destroyed')) {
+      if (entry.state === 'destroy_pending' && deletionAuthorized(entry)) { queued.push(entry.id); continue; }
+      const retired = await this.#inventory.retireUnused(entry.id, entry.revision, this.#release.id);
+      if (retired) queued.push(retired.id); else unresolved.push(entry.id);
+    }
+    return { queued, unresolved };
   }
   /** Stop this controller; this is not a request to delete pool resources. */
   async close(): Promise<void> { this.#closed = true; await this.#running; }

@@ -73,6 +73,13 @@ export class TestInventory implements PoolInventory {
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
   async setMode(mode: 'active' | 'draining') { this.db.prepare('UPDATE metadata SET mode=? WHERE id=1').run(mode); }
+  async retireUnused(id: string, revision: number, releaseId: string): Promise<PoolEntry | undefined> {
+    const current = this.get(id);
+    if (!current || current.revision !== revision || this.#read().mode !== 'draining' || current.role !== 'worker' || current.releaseId !== releaseId || current.everAssigned || !current.workerId || !['booting', 'ready'].includes(current.state)) return undefined;
+    const next: PoolEntry = { ...current, state: 'destroy_pending', revision: revision + 1, nextAttemptAt: 0,
+      destroyAuthorization: { kind: 'never_assigned', requestId: current.requestId, releaseId } };
+    delete next.ready; this.put(next); return next;
+  }
 }
 
 export function verdict(data: Buffer) {

@@ -116,4 +116,27 @@ export class SqlitePoolInventory implements PoolInventory {
       const next: PoolEntry = { ...current, state: 'ready', ready, attempts: { ...current.attempts, readiness: 0 }, revision: revision + 1 }; save(this.db, next); return next;
     });
   }
+  async retireUnused(id: string, revision: number, releaseId: string): Promise<PoolEntry | undefined> {
+    identifier(id); identifier(releaseId);
+    invariant(Number.isSafeInteger(revision) && revision >= 0, 'POOL_REVISION', 'Invalid pool revision.');
+    return this.tx(() => {
+      const current = parse(this.db.prepare('SELECT record FROM pool_entries WHERE id=?').get(id));
+      if (!current || current.revision !== revision || this.read().mode !== 'draining') return undefined;
+      // Unknown creation outcomes and quarantine require separate reconciliation, never guessed cleanup.
+      if (current.role !== 'worker' || current.releaseId !== releaseId || current.everAssigned || !current.workerId || !['booting', 'ready'].includes(current.state)) return undefined;
+      const worker = this.db.prepare('SELECT spent,status,mode FROM workers WHERE id=?').get(current.workerId);
+      if (worker && (worker.spent !== 0 || worker.mode !== 'phala' || !['booting', 'ready'].includes(String(worker.status)))) return undefined;
+      if (this.db.prepare('SELECT 1 FROM leases WHERE worker=?').get(current.workerId)
+        || this.db.prepare('SELECT 1 FROM worker_bindings WHERE worker=?').get(current.workerId)
+        || this.db.prepare('SELECT 1 FROM threads WHERE worker=?').get(current.workerId)
+        || this.db.prepare('SELECT 1 FROM checkpoints WHERE worker=?').get(current.workerId)
+        || this.db.prepare('SELECT 1 FROM capabilities WHERE worker=?').get(current.workerId)) return undefined;
+      const next: PoolEntry = { ...current, state: 'destroy_pending', revision: revision + 1, nextAttemptAt: this.clock.now(),
+        destroyAuthorization: { kind: 'never_assigned', requestId: current.requestId, releaseId } };
+      delete next.ready;
+      save(this.db, next);
+      this.db.prepare("UPDATE workers SET status='destroy_pending',ready_until=0 WHERE id=?").run(current.workerId);
+      return next;
+    });
+  }
 }

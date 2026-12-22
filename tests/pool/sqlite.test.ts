@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { ControlStore } from '../../src/control/store.ts';
 import type { CheckpointRef } from '../../src/core/contracts.ts';
@@ -17,7 +18,7 @@ function fixture(t: TestContext) {
   const deployment = store.createDeployment('tenant-a', version, 'manifest-a');
   const thread = store.createThread('tenant-a', deployment);
   t.after(() => { store.close(); rmSync(directory, { recursive: true, force: true }); });
-  return { get store() { return store; }, thread, version, reopen() { store.close(); store = new ControlStore(options); } };
+  return { get store() { return store; }, thread, version, path: options.path, reopen() { store.close(); store = new ControlStore(options); } };
 }
 function reservation(id: string, patch: Partial<ReserveWorkerInput> = {}): ReserveWorkerInput {
   return { id, requestId: 'request-' + id, releaseId: release.id, now: Date.now(), maxLive: 4, desiredPipeline: 3, maxProvisioning: 3, maxInventoryAgeMs: 30_000, ...patch };
@@ -120,4 +121,86 @@ test('only the committed current checkpoint transaction authorizes pool destruct
   assert.equal(deleting.state, 'destroy_pending');
   assert.deepEqual(deleting.destroyAuthorization, { kind: 'checkpoint_committed', threadId: f.thread.threadId, checkpointId: checkpoint.id, generation: lease.generation });
   assert.equal(deleting.everAssigned, true);
+});
+
+test('unused retirement requires drain, exact release and current revision and survives restart', async t => {
+  const f = fixture(t); const booting = await reserveBooting(f.store);
+  assert.equal(await f.store.pool.retireUnused(booting.id, booting.revision, release.id), undefined);
+  await f.store.pool.setMode('draining');
+  assert.equal(await f.store.pool.retireUnused(booting.id, booting.revision, 'another-release'), undefined);
+  assert.equal(await f.store.pool.retireUnused(booting.id, booting.revision - 1, release.id), undefined);
+  const retired = await f.store.pool.retireUnused(booting.id, booting.revision, release.id); assert(retired);
+  assert.equal(retired.state, 'destroy_pending'); assert.equal(retired.everAssigned, false);
+  assert.deepEqual(retired.destroyAuthorization, { kind: 'never_assigned', requestId: booting.requestId, releaseId: release.id });
+  f.reopen();
+  const snapshot = await f.store.pool.snapshot();
+  assert.equal(snapshot.mode, 'draining'); assert.deepEqual(snapshot.entries[0], retired);
+  assert.equal(await f.store.pool.retireUnused(retired.id, retired.revision, release.id), undefined);
+});
+
+test('retirement atomically removes actual ready-worker eligibility even after admission resumes', async t => {
+  const f = fixture(t); const worker = await workerFixture(); t.after(() => worker.close());
+  const booting = await reserveBooting(f.store);
+  const proof = await ReadinessProof.verify(worker.discovery, release, worker.readiness, AbortSignal.timeout(10_000));
+  const ready = await f.store.pool.markReady(booting.id, booting.revision, proof); assert(ready);
+  await f.store.pool.setMode('draining');
+  const retired = await f.store.pool.retireUnused(ready.id, ready.revision, release.id); assert(retired);
+  assert.equal(retired.ready, undefined);
+  await f.store.pool.setMode('active');
+  assert.throws(() => f.store.allocate(f.thread), /No eligible ready worker/);
+  assert.equal(await f.store.pool.markReady(ready.id, ready.revision, proof), undefined);
+  await assert.rejects(f.store.pool.markReady(retired.id, retired.revision, proof), /eligible/);
+});
+
+test('allocation winning before drain protects the worker and any failed-checkpoint state', async t => {
+  const f = fixture(t); const worker = await workerFixture(); t.after(() => worker.close());
+  const booting = await reserveBooting(f.store);
+  const proof = await ReadinessProof.verify(worker.discovery, release, worker.readiness, AbortSignal.timeout(10_000));
+  const ready = await f.store.pool.markReady(booting.id, booting.revision, proof); assert(ready);
+  const lease = f.store.allocate(f.thread);
+  await f.store.pool.setMode('draining');
+  assert.equal(await f.store.pool.retireUnused(ready.id, ready.revision, release.id), undefined);
+  let current = (await f.store.pool.snapshot()).entries[0]!;
+  assert.equal(await f.store.pool.retireUnused(current.id, current.revision, release.id), undefined);
+  f.store.beginCheckpoint(lease); f.store.checkpointFailed(lease);
+  current = (await f.store.pool.snapshot()).entries[0]!;
+  assert.equal(current.state, 'quarantined');
+  assert.equal(await f.store.pool.retireUnused(current.id, current.revision, release.id), undefined);
+  assert.equal(current.destroyAuthorization, undefined);
+});
+
+test('retirement preserves unmanaged resources and ambiguous or quarantined unused workers', async t => {
+  const f = fixture(t); f.store.pool.observeAccount(['cvm-external'], true, Date.now());
+  const pending = await f.store.pool.reserveWorker(reservation('pending')); assert(pending);
+  const suspect = await f.store.pool.reserveWorker(reservation('suspect')); assert(suspect);
+  const quarantined = await f.store.pool.update(suspect.id, suspect.revision, { state: 'quarantined', workerId: 'cvm-suspect' }); assert(quarantined);
+  await f.store.pool.setMode('draining');
+  const before = await f.store.pool.snapshot();
+  for (const row of before.entries) assert.equal(await f.store.pool.retireUnused(row.id, row.revision, release.id), undefined);
+  assert.deepEqual(await f.store.pool.snapshot(), before);
+});
+
+test('residual tenant references independently prevent unused retirement despite an unspent pool record', async t => {
+  for (const reference of ['lease', 'binding', 'thread', 'checkpoint', 'capability', 'spent', 'mode', 'status']) {
+    await t.test(reference, async t => {
+      const f = fixture(t); const booting = await reserveBooting(f.store);
+      const db = new DatabaseSync(f.path);
+      try {
+        db.prepare('INSERT INTO workers(id,mode,status,ready_until,endpoint,evidence_ref) VALUES (?,?,?,?,?,?)')
+          .run('cvm-test', 'phala', 'booting', 0, 'https://worker.invalid', 'synthetic-evidence');
+        const { threadId, tenantId } = f.thread; const epoch = f.store.authority.epoch;
+        if (reference === 'lease') db.prepare('INSERT INTO leases(thread,tenant,worker,generation,epoch,expires) VALUES (?,?,?,?,?,?)').run(threadId, tenantId, 'cvm-test', 1, epoch, Date.now() + 60_000);
+        if (reference === 'binding') db.prepare('INSERT INTO worker_bindings(worker,tenant,thread,generation) VALUES (?,?,?,?)').run('cvm-test', tenantId, threadId, 1);
+        if (reference === 'thread') db.prepare('UPDATE threads SET worker=? WHERE id=?').run('cvm-test', threadId);
+        if (reference === 'checkpoint') db.prepare('INSERT INTO checkpoints(id,tenant,thread,worker,generation,epoch,digest,bytes,created,interrupted) VALUES (?,?,?,?,?,?,?,?,?,?)').run('synthetic-checkpoint', tenantId, threadId, 'cvm-test', 1, epoch, 'sha256:' + 'cd'.repeat(32), 1, Date.now(), 0);
+        if (reference === 'capability') db.prepare('INSERT INTO capabilities(hash,tenant,thread,worker,generation,epoch,expires,purpose,assignment) VALUES (?,?,?,?,?,?,?,?,?)').run('synthetic-capability-hash', tenantId, threadId, 'cvm-test', 1, epoch, Date.now() + 60_000, 'worker', null);
+        if (reference === 'spent') db.prepare('UPDATE workers SET spent=1 WHERE id=?').run('cvm-test');
+        if (reference === 'mode') db.prepare("UPDATE workers SET mode='local' WHERE id=?").run('cvm-test');
+        if (reference === 'status') db.prepare("UPDATE workers SET status='quarantined' WHERE id=?").run('cvm-test');
+        await f.store.pool.setMode('draining');
+        assert.equal(await f.store.pool.retireUnused(booting.id, booting.revision, release.id), undefined);
+        assert.deepEqual((await f.store.pool.snapshot()).entries[0], booting);
+      } finally { db.close(); }
+    });
+  }
 });

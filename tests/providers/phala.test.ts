@@ -5,6 +5,9 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { createPhalaApi, FileProvisionJournal, PhalaWorkerProvider, type PhalaApi, type PhalaTemplate, type CloudWorker, type ProvisionJournal } from '../../src/providers/phala.ts';
 
+const workerId = '550e8400e29b41d4a716446655440000';
+const dashedWorkerId = '550E8400-E29B-41D4-A716-446655440000';
+const opaqueId = 'cvmx7Qp2Yz9A';
 const template: PhalaTemplate = { namePrefix: 'test-worker', dockerCompose: 'services:\n  supervisor:\n    image: registry.example/supervisor@sha256:' + '11'.repeat(32) + '\n', instanceType: 'tdx.medium', osImage: 'dstack-0.6.7', approvedOsImageHash: 'cc'.repeat(32), approvedComposeHash: 'bb'.repeat(32), diskSizeGb: 20, kms: 'phala' };
 function deferred() { let resolve!: () => void; const promise = new Promise<void>(done => { resolve = done; }); return { promise, resolve }; }
 async function fixture() {
@@ -28,7 +31,7 @@ async function fixture() {
       assert.equal(input.app_id, 'aa'.repeat(20));
       assert.equal(input.compose_hash, template.approvedComposeHash);
       assert.equal(input.token, 'test-only-one-time-token');
-      created = { id: 'worker-1', name: calls.names.at(-1)!, appId: 'aa'.repeat(20), status: 'starting' };
+      created = { id: workerId, name: calls.names.at(-1)!, appId: 'aa'.repeat(20), status: 'starting' };
       return created;
     },
     async destroy() { calls.deleted++; created = null; },
@@ -40,11 +43,11 @@ test('one committed worker for concurrent retries and after provider restart; no
   const f = await fixture();
   try {
     const results = await Promise.all(Array.from({ length: 10 }, () => f.provider.provision('request-1')));
-    assert.deepEqual(results, Array.from({ length: 10 }, () => ({ workerId: 'worker-1' })));
+    assert.deepEqual(results, Array.from({ length: 10 }, () => ({ workerId: workerId })));
     assert.equal(f.calls.prepared, 1);
     assert.equal(f.calls.committed, 1);
     const restarted = new PhalaWorkerProvider({ api: f.api, journal: f.journal, template });
-    assert.deepEqual(await restarted.provision('request-1'), { workerId: 'worker-1' });
+    assert.deepEqual(await restarted.provision('request-1'), { workerId: workerId });
     assert.equal(f.calls.committed, 1);
     const record = await f.journal.get('request-1');
     assert.equal(record!.worker!.status, 'starting');
@@ -62,7 +65,7 @@ test('lost commit response is reconciled by recorded app identity without a seco
     await assert.rejects(f.provider.provision('request-2'), /reconcile/);
     assert.equal((await f.journal.get('request-2'))!.phase, 'committing');
     const restarted = new PhalaWorkerProvider({ api: f.api, journal: f.journal, template });
-    assert.deepEqual(await restarted.provision('request-2'), { workerId: 'worker-1' });
+    assert.deepEqual(await restarted.provision('request-2'), { workerId: workerId });
     assert.equal(f.calls.committed, 1);
   } finally { await f.close(); }
 });
@@ -161,10 +164,10 @@ test('delete acceptance is not deletion confirmation; still-present workers stay
     await f.provider.provision('request-8');
     const remove = f.api.destroy;
     f.api.destroy = async () => { f.calls.deleted++; };
-    await assert.rejects(f.provider.destroy('worker-1'), /unavailable/);
+    await assert.rejects(f.provider.destroy(workerId), /unavailable/);
     f.api.destroy = remove;
-    await f.provider.destroy('worker-1');
-    await f.provider.destroy('worker-1');
+    await f.provider.destroy(workerId);
+    await f.provider.destroy(workerId);
   } finally { await f.close(); }
 });
 
@@ -174,5 +177,98 @@ test('templates fail closed on mutable images, unrendered values or omitted cred
     assert.throws(() => new PhalaWorkerProvider({ api: f.api, journal: f.journal, template: { ...template, dockerCompose: 'services:\n  worker:\n    image: example:latest\n' } }), /pinned by digest/);
     assert.throws(() => new PhalaWorkerProvider({ api: f.api, journal: f.journal, template: { ...template, dockerCompose: 'services:\n  worker:\n    image: ${WORKER_IMAGE}\n' } }), /Render/);
     assert.throws(() => createPhalaApi({ apiKey: '', workspace: '' }), /Explicit/);
+  } finally { await f.close(); }
+});
+
+function detail(patch: Record<string, unknown> = {}) {
+  return { id: opaqueId, vm_uuid: dashedWorkerId, name: 'test-worker-name', status: 'running', app_id: 'aa'.repeat(20), instance_id: 'ee'.repeat(20), gateway: {}, resource: { memory_in_mb: 4096 }, ...patch };
+}
+function committed(patch: Record<string, unknown> = {}) {
+  return { ...detail(), status: 'starting', teepod_id: 1, teepod: null, user_id: null, base_image: template.osImage, vcpu: 2, memory: 4096, disk_size: 20, docker_compose_file: null, created_at: '2026-12-22T00:00:00Z', ...patch };
+}
+
+test('pinned SDK lifecycle maps opaque record IDs to one canonical UUID for commit, lookup and delete', async t => {
+  const calls: { path: string; method: string | undefined }[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input)); calls.push({ path: url.pathname, method: init?.method });
+    if (init?.method === 'DELETE') return new Response(null, { status: 204 });
+    return Response.json(init?.method === 'POST' ? committed() : detail());
+  });
+  const sdk = createPhalaApi({ apiKey: 'test-only-key', workspace: 'test-workspace' });
+  const signal = AbortSignal.timeout(10_000);
+  assert.equal((await sdk.commit({ token: 'test-only-token' }, signal)).id, workerId);
+  assert.equal((await sdk.findByName('test-worker-name', signal))?.id, workerId);
+  assert.equal((await sdk.findById(dashedWorkerId, signal))?.id, workerId);
+  await sdk.destroy(dashedWorkerId, signal);
+  assert.deepEqual(calls, [
+    { path: '/api/v1/cvms', method: 'POST' },
+    { path: '/api/v1/cvms/test-worker-name', method: 'GET' },
+    { path: '/api/v1/cvms/' + workerId, method: 'GET' },
+    { path: '/api/v1/cvms/' + workerId, method: 'DELETE' },
+  ]);
+});
+
+test('lifecycle rejects opaque aliases before I/O and mismatched returned UUIDs or names', async t => {
+  let calls = 0; let response = detail();
+  t.mock.method(globalThis, 'fetch', async () => { calls++; return Response.json(response); });
+  const sdk = createPhalaApi({ apiKey: 'test-only-key', workspace: 'test-workspace' });
+  const signal = AbortSignal.timeout(10_000);
+  for (const id of [opaqueId, 'worker-name', 'aa'.repeat(20), 'app_' + 'aa'.repeat(20)]) {
+    await assert.rejects(sdk.findById(id, signal), /exact management VM UUID/);
+    await assert.rejects(sdk.destroy(id, signal), /exact management VM UUID/);
+  }
+  assert.equal(calls, 0);
+  for (const patch of [{ vm_uuid: null }, { vm_uuid: undefined }, { vm_uuid: '550e8400e29b41d4a716446655440001' }, { id: '550e8400e29b41d4a716446655440001' }]) {
+    response = detail(patch); await assert.rejects(sdk.findById(workerId, signal));
+  }
+  response = detail(); await assert.rejects(sdk.findByName('different-name', signal), /another worker name/);
+});
+
+test('non-v4 or wrong-variant UUID-shaped aliases never reach lifecycle lookup or deletion', async t => {
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => { calls++; throw new Error('unexpected network call'); });
+  const sdk = createPhalaApi({ apiKey: 'test-only-key', workspace: 'test-workspace' });
+  const signal = AbortSignal.timeout(10_000);
+  for (const id of ['a'.repeat(32), '550e8400e29b11d4a716446655440000', '550e8400-e29b-51d4-a716-446655440000', '550e8400e29b41d47166446655440000', '550e8400-e29b-41d4-c716-446655440000']) {
+    await assert.rejects(sdk.findById(id, signal), /exact management VM UUID/);
+    await assert.rejects(sdk.destroy(id, signal), /exact management VM UUID/);
+  }
+  assert.equal(calls, 0);
+});
+
+test('commit with no authoritative VM UUID stays uncertain and does not issue another create', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'tee-provision-sdk-test-'));
+  const journal = new FileProvisionJournal(directory); let name = ''; let commits = 0; let gets = 0;
+  t.mock.method(globalThis, 'fetch', async (_input: string | URL | Request, init?: RequestInit) => {
+    if (init?.method === 'GET') {
+      if (++gets === 1) return Response.json({}, { status: 404 });
+      return Response.json(detail({ name }));
+    }
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    if ('name' in body) {
+      name = String(body.name);
+      return Response.json({ app_id: 'aa'.repeat(20), compose_hash: template.approvedComposeHash, token: 'test-only-token', os_image_hash: template.approvedOsImageHash });
+    }
+    commits++; return Response.json(committed({ name, vm_uuid: null }));
+  });
+  try {
+    const sdk = createPhalaApi({ apiKey: 'test-only-key', workspace: 'test-workspace' });
+    await assert.rejects(new PhalaWorkerProvider({ api: sdk, journal, template }).provision('sdk-uncertain'), /exact management VM UUID/);
+    assert.equal((await journal.get('sdk-uncertain'))?.phase, 'committing');
+    const result = await new PhalaWorkerProvider({ api: sdk, journal, template }).provision('sdk-uncertain');
+    assert.deepEqual(result, { workerId }); assert.equal(commits, 1);
+    assert.equal((await journal.get('sdk-uncertain'))?.worker?.id, workerId);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('opaque-only committed journals are not adopted or used for deletion', async () => {
+  const f = await fixture();
+  try {
+    await f.provider.provision('invalid-journal');
+    const record = (await f.journal.get('invalid-journal'))!;
+    await f.journal.put({ ...record, worker: { ...record.worker!, id: opaqueId } });
+    await assert.rejects(new PhalaWorkerProvider({ api: f.api, journal: f.journal, template }).provision('invalid-journal'), /exact management VM UUID/);
+    await assert.rejects(f.provider.destroy(opaqueId), /exact management VM UUID/);
+    assert.equal(f.calls.committed, 1); assert.equal(f.calls.deleted, 0);
   } finally { await f.close(); }
 });

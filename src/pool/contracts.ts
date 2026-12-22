@@ -6,7 +6,8 @@ export type PoolOperation = 'provision' | 'readiness' | 'destroy';
 export interface PoolAttempts { provision: number; readiness: number; destroy: number }
 export type DestroyAuthorization =
   | { kind: 'checkpoint_committed'; threadId: string; checkpointId: string; generation: number }
-  | { kind: 'terminal_delete'; tombstoneId: string };
+  | { kind: 'terminal_delete'; tombstoneId: string }
+  | { kind: 'never_assigned'; requestId: string; releaseId: string };
 
 export interface PoolEntry {
   /** Stable reservation identity, created before the provider has a worker ID. */
@@ -61,6 +62,8 @@ export interface PoolInventory {
   update(id: string, revision: number, patch: PoolUpdate): Promise<PoolEntry | undefined>;
   /** Atomically update the pool row AND allocator eligibility, checking revision and unspent state. */
   markReady(id: string, revision: number, proof: ReadinessProof): Promise<PoolEntry | undefined>;
+  /** While draining, atomically fence an owned booting/ready worker that has never had any tenant binding. */
+  retireUnused(id: string, revision: number, releaseId: string): Promise<PoolEntry | undefined>;
   setMode(mode: 'active' | 'draining'): Promise<void>;
 }
 

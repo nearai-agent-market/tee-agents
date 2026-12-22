@@ -1,12 +1,14 @@
 import { resolveCname, resolveTxt } from 'node:dns/promises';
-import { createClient, getCvmInfo, getCvmList, getCvmNetwork } from '@phala/cloud';
+import { getCvmInfo, getCvmList, getCvmNetwork } from '@phala/cloud';
 import type { Clock } from '../core/contracts.ts';
 import { systemClock } from '../core/contracts.ts';
 import { invariant, PlatformError } from '../core/errors.ts';
 import { positiveInteger } from '../core/validate.ts';
 import type { DiscoverWorker, WorkerDiscovery } from '../pool/contracts.ts';
 import { hex, object } from './attestation.ts';
-import { PHALA_API_ORIGIN, PHALA_API_VERSION } from './phala.ts';
+import { createPhalaClient } from './phala-client.ts';
+import { canonicalManagementId, managementIdFromRow } from './phala-identity.ts';
+export { canonicalManagementId } from './phala-identity.ts';
 
 /** Injectable read-only seam. Production uses createPhalaDiscoveryApi. */
 export interface PhalaDiscoveryApi {
@@ -31,11 +33,6 @@ export const systemRoutingDns: RoutingDns = {
   cname: (hostname, signal) => bounded(resolveCname(hostname), signal),
 };
 
-/** Exact management UUIDs only: an app/name alias can select another replica. */
-export function canonicalManagementId(value: unknown): string {
-  invariant(typeof value === 'string' && /^(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12})$/.test(value), 'PHALA_EXACT_ID_REQUIRED', 'An exact management VM UUID is required; app and name aliases are not accepted.');
-  return value.replaceAll('-', '').toLowerCase();
-}
 function domain(value: unknown): string {
   invariant(typeof value === 'string' && value.length <= 253 && /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}$/.test(value), 'PHALA_ROUTING_POLICY', 'An explicit DNS domain without wildcards is required.');
   return value;
@@ -57,7 +54,7 @@ function redactedCode(error: unknown): string {
 export function createPhalaDiscoveryApi(options: { apiKey: string; workspace: string; timeoutMs?: number }): PhalaDiscoveryApi {
   invariant(options.apiKey.trim().length > 0 && options.workspace.trim().length > 0, 'PHALA_CONFIG_REQUIRED', 'Explicit Phala credentials and workspace are required.');
   const timeout = positiveInteger(options.timeoutMs ?? 30_000, 120_000);
-  const client = (signal: AbortSignal) => createClient({ apiKey: options.apiKey, workspace: options.workspace, baseURL: PHALA_API_ORIGIN, version: PHALA_API_VERSION, timeout, retry: 0, redirect: 'error', signal });
+  const client = (signal: AbortSignal) => createPhalaClient({ apiKey: options.apiKey, workspace: options.workspace, timeout, signal });
   async function call<T>(operation: () => Promise<T>): Promise<T> {
     try { return await operation(); }
     catch { throw new PlatformError('PHALA_DISCOVERY_UNAVAILABLE', 'Phala management discovery is unavailable.', 503); }
@@ -66,13 +63,13 @@ export function createPhalaDiscoveryApi(options: { apiKey: string; workspace: st
     // No status, name, region, node, family or instance-type filters may hide CVMs.
     listPage: (page, pageSize, signal) => call(() => getCvmList(client(signal), { page, page_size: pageSize, family: 'all' })),
     async info(workerId, signal) {
-      canonicalManagementId(workerId);
+      const id = canonicalManagementId(workerId);
       return call(async () => {
-        try { return await getCvmInfo(client(signal), { id: workerId, include_compose: false }); }
+        try { return await getCvmInfo(client(signal), { uuid: id, include_compose: false }); }
         catch (error) { if (typeof error === 'object' && error !== null && 'status' in error && error.status === 404) return null; throw error; }
       });
     },
-    network(workerId, signal) { canonicalManagementId(workerId); return call(() => getCvmNetwork(client(signal), { id: workerId })); },
+    network(workerId, signal) { const uuid = canonicalManagementId(workerId); return call(() => getCvmNetwork(client(signal), { uuid })); },
   };
 }
 
@@ -104,6 +101,7 @@ export class PhalaAccountInventory {
       signal.throwIfAborted();
       const scan = async (): Promise<Map<string, string>> => {
         const found = new Map<string, string>();
+        const recordIds = new Set<string>();
         let expected: { total: number; pages: number; pageSize: number } | undefined;
         for (let page = 1; page <= this.#options.maxPages; page++) {
           signal.throwIfAborted();
@@ -116,9 +114,10 @@ export class PhalaAccountInventory {
           const expectedLength = Math.min(pageSize, Math.max(0, total - (page - 1) * pageSize));
           invariant(response.items.length === expectedLength, 'PHALA_PAGINATION_INVALID', 'Phala omitted an inventory page item.');
           for (const raw of response.items) {
-            const row = object(raw); const canonical = canonicalManagementId(row.id);
+            const row = object(raw); const canonical = managementIdFromRow(row);
             invariant(!found.has(canonical), 'PHALA_INVENTORY_CHANGED', 'Phala repeated a CVM across inventory pages.');
-            if (row.vm_uuid !== undefined && row.vm_uuid !== null) invariant(canonicalManagementId(row.vm_uuid) === canonical, 'PHALA_INVENTORY_IDENTITY', 'Phala management identity metadata differs.');
+            invariant(!recordIds.has(String(row.id)), 'PHALA_INVENTORY_IDENTITY', 'Phala reused a management record ID for different VM UUIDs.');
+            recordIds.add(String(row.id));
             found.set(canonical, String(row.id)); seen.set(canonical, String(row.id));
           }
           if (page >= pages) { invariant(found.size === total, 'PHALA_PAGINATION_INVALID', 'Phala inventory is incomplete.'); return found; }
@@ -128,12 +127,12 @@ export class PhalaAccountInventory {
       const first = await scan(); const second = await scan();
       invariant(first.size === second.size && [...first.keys()].every(id => second.has(id) && first.get(id) === second.get(id)), 'PHALA_INVENTORY_CHANGED', 'Consecutive Phala inventory scans did not agree.');
       signal.throwIfAborted();
-      const workerIds = Object.freeze([...second.values()].sort());
+      const workerIds = Object.freeze([...second.keys()].sort());
       // Timestamp the beginning, not the end: a slow listing must not become freshly authoritative.
       await this.#sink.observeAccount(workerIds, true, started);
       return { workerIds, complete: true, observedAt: started, pagesRead };
     } catch (error) {
-      const workerIds = Object.freeze([...seen.values()].sort()); const observedAt = this.#clock.now();
+      const workerIds = Object.freeze([...seen.keys()].sort()); const observedAt = this.#clock.now();
       await this.#sink.observeAccount(workerIds, false, observedAt);
       return { workerIds, complete: false, observedAt, pagesRead, errorCode: redactedCode(error) };
     }
@@ -156,21 +155,20 @@ function validateRouting(input: InstanceRoutingPolicy): Readonly<InstanceRouting
   if (input.kind === 'custom-domain') domain(input.domainSuffix);
   return Object.freeze({ ...input, gatewayDomains });
 }
-function identity(row: Record<string, unknown>, workerId: string): { appId: string; instanceId: string; gatewayDomain: string } | undefined {
+function identity(row: Record<string, unknown>, workerId: string): { recordId: string; appId: string; instanceId: string; gatewayDomain: string } | undefined {
   const requested = canonicalManagementId(workerId);
-  invariant(canonicalManagementId(row.id) === requested, 'PHALA_WORKER_IDENTITY', 'Discovery returned another management worker.');
-  if (row.vm_uuid !== undefined && row.vm_uuid !== null) invariant(canonicalManagementId(row.vm_uuid) === requested, 'PHALA_WORKER_IDENTITY', 'VM UUID and management ID differ.');
+  invariant(managementIdFromRow(row) === requested, 'PHALA_WORKER_IDENTITY', 'Discovery returned another management worker.');
   invariant(typeof row.status === 'string' && typeof row.in_progress === 'boolean', 'PHALA_RESPONSE_INVALID', 'Phala omitted worker state.');
   if (row.status !== 'running' || row.in_progress || row.app_id == null || row.instance_id == null) return undefined;
   const gateway = object(row.gateway);
-  return { appId: hex(row.app_id, 20), instanceId: hex(row.instance_id, 20), gatewayDomain: domain(gateway.base_domain) };
+  return { recordId: String(row.id), appId: hex(row.app_id, 20), instanceId: hex(row.instance_id, 20), gatewayDomain: domain(gateway.base_domain) };
 }
 
 export function createPhalaWorkerDiscovery(options: { api: PhalaDiscoveryApi; routing: InstanceRoutingPolicy; dns?: RoutingDns; timeoutMs?: number }): DiscoverWorker {
   const routing = validateRouting(options.routing); const dns = options.dns ?? systemRoutingDns;
   const timeoutMs = positiveInteger(options.timeoutMs ?? 10_000, 120_000);
   return async (workerId: string, parent: AbortSignal): Promise<WorkerDiscovery | undefined> => {
-    canonicalManagementId(workerId);
+    workerId = canonicalManagementId(workerId);
     const signal = AbortSignal.any([parent, AbortSignal.timeout(timeoutMs)]);
     try {
       signal.throwIfAborted();
@@ -212,7 +210,7 @@ export function createPhalaWorkerDiscovery(options: { api: PhalaDiscoveryApi; ro
       const afterRaw = await bounded(options.api.info(workerId, signal), signal);
       if (afterRaw === null) return undefined;
       const after = identity(object(afterRaw), workerId);
-      invariant(after && after.appId === initial.appId && after.instanceId === initial.instanceId && after.gatewayDomain === initial.gatewayDomain, 'PHALA_WORKER_CHANGED', 'Worker identity changed during discovery.');
+      invariant(after && after.recordId === initial.recordId && after.appId === initial.appId && after.instanceId === initial.instanceId && after.gatewayDomain === initial.gatewayDomain, 'PHALA_WORKER_CHANGED', 'Worker identity changed during discovery.');
       return { workerId, status: 'running', appId: initial.appId, instanceId: initial.instanceId, origin: destination };
     } catch (error) {
       if (error instanceof PlatformError) throw error;

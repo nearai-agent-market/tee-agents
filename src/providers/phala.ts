@@ -1,14 +1,16 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, rename } from 'node:fs/promises';
 import { join } from 'node:path';
-import { createClient, provisionCvm, commitCvmProvision, deleteCvm, getCvmInfo, type ProvisionCvmRequest, type CommitCvmProvisionRequest } from '@phala/cloud';
+import { provisionCvm, commitCvmProvision, deleteCvm, getCvmInfo, type ProvisionCvmRequest, type CommitCvmProvisionRequest } from '@phala/cloud';
 import { parse as parseYaml } from 'yaml';
 import type { WorkerProvider } from '../core/contracts.ts';
 import { invariant, PlatformError } from '../core/errors.ts';
 import { hex, object } from './attestation.ts';
+import { createPhalaClient } from './phala-client.ts';
+import { canonicalManagementId, managementIdFromRow } from './phala-identity.ts';
 
-export const PHALA_API_VERSION = '2026-11-11' as const;
-export const PHALA_API_ORIGIN = 'https://cloud-api.phala.com/api/v1';
+export { PHALA_API_VERSION, PHALA_API_ORIGIN } from './phala-client.ts';
+/** id is the canonical management vm_uuid, never the API's opaque record id. */
 export interface CloudWorker { id: string; name: string; appId: string; instanceId?: string; status: string }
 export interface PreparedWorker { appId: string; composeHash: string; token: string; osImageHash: string }
 /** Injectable only for tests; production factory below always uses the pinned official SDK. */
@@ -35,13 +37,13 @@ async function cloudOperation<T>(signal: AbortSignal, operation: () => Promise<T
 function cloudWorker(value: unknown): CloudWorker {
   const row = object(value);
   invariant(typeof row.id === 'string' && row.id.length > 0 && typeof row.name === 'string' && typeof row.status === 'string', 'PHALA_RESPONSE_INVALID', 'Phala returned incomplete worker metadata.');
-  return { id: row.id, name: row.name, appId: hex(row.app_id, 20), status: row.status, ...(typeof row.instance_id === 'string' && row.instance_id.length > 0 ? { instanceId: hex(row.instance_id, 20) } : {}) };
+  return { id: managementIdFromRow(row), name: row.name, appId: hex(row.app_id, 20), status: row.status, ...(typeof row.instance_id === 'string' && row.instance_id.length > 0 ? { instanceId: hex(row.instance_id, 20) } : {}) };
 }
 export function createPhalaApi(options: { apiKey: string; workspace: string; timeoutMs?: number }): PhalaApi {
   invariant(options.apiKey.trim().length > 0 && options.workspace.trim().length > 0, 'PHALA_CONFIG_REQUIRED', 'Explicit Phala credentials and workspace are required.');
   const timeout = options.timeoutMs ?? 30_000;
   invariant(Number.isSafeInteger(timeout) && timeout > 0 && timeout <= 120_000, 'PHALA_CONFIG_REQUIRED', 'Invalid Phala API timeout.');
-  const client = (signal: AbortSignal) => createClient({ apiKey: options.apiKey, workspace: options.workspace, baseURL: PHALA_API_ORIGIN, version: PHALA_API_VERSION, timeout, retry: 0, redirect: 'error', signal });
+  const client = (signal: AbortSignal) => createPhalaClient({ apiKey: options.apiKey, workspace: options.workspace, timeout, signal });
   return {
     async prepare(input, signal) {
       const prepared = await provisionCvm(client(signal), input);
@@ -50,15 +52,25 @@ export function createPhalaApi(options: { apiKey: string; workspace: string; tim
     },
     async commit(input, signal) { return cloudWorker(await commitCvmProvision(client(signal), input)); },
     async findByName(name, signal) {
-      try { return cloudWorker(await getCvmInfo(client(signal), { name })); }
+      try {
+        const worker = cloudWorker(await getCvmInfo(client(signal), { name, include_compose: false }));
+        invariant(worker.name === name, 'PHALA_WORKER_IDENTITY', 'Phala returned another worker name.');
+        return worker;
+      }
       catch (error) { if (typeof error === 'object' && error !== null && 'status' in error && error.status === 404) return null; throw error; }
     },
     async findById(id, signal) {
-      try { return cloudWorker(await getCvmInfo(client(signal), { id })); }
+      id = canonicalManagementId(id);
+      try {
+        const worker = cloudWorker(await getCvmInfo(client(signal), { uuid: id, include_compose: false }));
+        invariant(worker.id === id, 'PHALA_WORKER_IDENTITY', 'Phala returned another management worker.');
+        return worker;
+      }
       catch (error) { if (typeof error === 'object' && error !== null && 'status' in error && error.status === 404) return null; throw error; }
     },
     async destroy(id, signal) {
-      try { await deleteCvm(client(signal), { id }); }
+      id = canonicalManagementId(id);
+      try { await deleteCvm(client(signal), { uuid: id }); }
       catch (error) { if (typeof error === 'object' && error !== null && 'status' in error && error.status === 404) return; throw error; }
     },
   };
@@ -95,6 +107,7 @@ export class FileProvisionJournal implements ProvisionJournal {
       if (row.worker !== undefined) {
         const worker = object(row.worker);
         invariant(typeof worker.id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(worker.id) && worker.name === row.name && typeof worker.status === 'string', 'PROVISION_JOURNAL_INVALID', 'Committed worker record is invalid.');
+        invariant(worker.id === canonicalManagementId(worker.id), 'PROVISION_JOURNAL_INVALID', 'Committed worker UUID is not canonical.');
         hex(worker.appId, 20);
         if (worker.instanceId !== undefined) hex(worker.instanceId, 20);
       }
@@ -174,12 +187,13 @@ export class PhalaWorkerProvider implements WorkerProvider {
       if (record) invariant(record.templateHash === this.#hash && record.name === name, 'PROVISION_CONFLICT', 'A provisioning request cannot change its template.');
       if (record?.phase === 'committed') {
         invariant(record.worker, 'PROVISION_JOURNAL_INVALID', 'Committed worker metadata is missing.');
-        return { workerId: record.worker.id };
+        return { workerId: canonicalManagementId(record.worker.id) };
       }
       // Reconcile an uncertain commit; never issue a second create after losing its response.
       if (record?.phase === 'committing') {
         const found = await cloudOperation(controller.signal, () => this.#api.findByName(name, controller.signal));
         invariant(found && record.prepared && found.name === name && found.appId === record.prepared.appId, 'PROVISION_UNCERTAIN', 'An earlier cloud create is unresolved; reconcile it before allocating another worker.', 503);
+        found.id = canonicalManagementId(found.id);
         await this.#journal.put({ ...record, phase: 'committed', worker: found });
         return { workerId: found.id };
       }
@@ -204,6 +218,7 @@ export class PhalaWorkerProvider implements WorkerProvider {
       await this.#journal.put(record);
       const worker = await cloudOperation(controller.signal, () => this.#api.commit({ app_id: prepared.appId, compose_hash: prepared.composeHash, token: prepared.token, env_keys: [] }, controller.signal));
       invariant(worker.name === name && worker.appId === record.prepared!.appId, 'PHALA_RESPONSE_INVALID', 'Committed worker identity differs from the prepared worker.');
+      worker.id = canonicalManagementId(worker.id);
       await this.#journal.put({ ...record, phase: 'committed', worker });
       return { workerId: worker.id };
     } catch (error) {
@@ -213,7 +228,7 @@ export class PhalaWorkerProvider implements WorkerProvider {
     } finally { clearTimeout(timer); }
   }
   async destroy(workerId: string): Promise<void> {
-    invariant(/^[a-zA-Z0-9_-]{1,128}$/.test(workerId), 'INVALID_WORKER_ID', 'Invalid worker ID.');
+    workerId = canonicalManagementId(workerId);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.#timeoutMs);
     try {
