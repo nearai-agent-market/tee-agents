@@ -13,5 +13,7 @@
 !deploy/worker/**
 !deploy/services/
 !deploy/services/**
+!deploy/control/
+!deploy/control/**
 !.tools/bin/
 !.tools/bin/restic

@@ -8,7 +8,8 @@ RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 COPY src ./src
 COPY deploy/worker/init-network.sh /opt/tee-agents/bin/init-worker-network
 COPY deploy/worker/entrypoint.sh /opt/tee-agents/bin/worker-entrypoint
+COPY deploy/control/entrypoint.sh /opt/tee-agents/bin/control-entrypoint
 COPY .tools/bin/restic /usr/local/bin/restic
-RUN chmod 0755 /usr/local/bin/restic /opt/tee-agents/bin/init-worker-network /opt/tee-agents/bin/worker-entrypoint
+RUN chmod 0755 /usr/local/bin/restic /opt/tee-agents/bin/init-worker-network /opt/tee-agents/bin/worker-entrypoint /opt/tee-agents/bin/control-entrypoint
 USER 1000:1000
 ENTRYPOINT ["node", "src/services/worker-main.ts"]

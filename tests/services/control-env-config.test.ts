@@ -1,0 +1,79 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createHash } from 'node:crypto';
+import { CONTROL_BOOTSTRAP_MAX_BYTES, CONTROL_STATE_PATH, CONTROL_BACKUP_MOUNT, controlConfiguration, decodeControlEnvironment, validateSealedControlConfiguration, type SealedControlConfiguration } from '../../src/services/control-env-config.ts';
+import { controlEnvironment, sealedControl, sealedControlS3 } from './control-env-fixture.ts';
+import { validateControlConfiguration } from '../../src/services/control-config.ts';
+
+test('sealed control configuration validates existing contracts and fixes all trusted file and mount paths', () => {
+  const raw = sealedControl(), value = validateSealedControlConfiguration(raw);
+  raw.credentials.nearApiKey = 'changed-local-fixture'; raw.settings.pool.maxLive = 999;
+  assert.equal(value.settings.pool.maxLive, 5); assert.equal(value.credentials.nearApiKey, 'synthetic-near-local-fixture');
+  const config = controlConfiguration(value, `${CONTROL_STATE_PATH}/private/generation`, { certificatePath: `${CONTROL_STATE_PATH}/tls/cert.pem`, keyPath: `${CONTROL_STATE_PATH}/tls/key.pem` });
+  assert.equal(config.port, 8443); assert.equal(config.dstackEndpoint, '/var/run/dstack.sock');
+  assert(config.backup.kind !== 's3'); assert.equal(config.backup.mountPoint, CONTROL_BACKUP_MOUNT); assert.equal(config.backup.binary, '/usr/local/bin/restic');
+  assert(Object.values(config.paths).every(path => path.startsWith(CONTROL_STATE_PATH + '/')));
+  assert.equal(config.phala.apiKeyPath, `${CONTROL_STATE_PATH}/private/generation/phala-token`);
+});
+
+test('sealed values are removed even on failure, while the receipt binds their exact original bytes', () => {
+  const env = controlEnvironment(), before = { ...env };
+  const receipt = decodeControlEnvironment(env);
+  const entries = [{ key: 'TEE_BOOTSTRAP_ID', value: before.TEE_BOOTSTRAP_ID }, { key: 'TEE_CONTROL_BOOTSTRAP', value: before.TEE_CONTROL_BOOTSTRAP }].sort((a,b) => a.key.localeCompare(b.key));
+  assert.equal(receipt.environmentDigest, createHash('sha256').update(JSON.stringify(entries)).digest('hex'));
+  assert.deepEqual(env, { RETAINED_PUBLIC_FIELD: 'public' });
+  const spaced = { ...before, TEE_CONTROL_BOOTSTRAP: JSON.stringify(sealedControl(), null, 2) };
+  assert.notEqual(decodeControlEnvironment(spaced).environmentDigest, receipt.environmentDigest);
+  for (const encoded of ['', '{', 'x'.repeat(CONTROL_BOOTSTRAP_MAX_BYTES + 1), '{"version":1}']) {
+    const invalid = { TEE_BOOTSTRAP_ID: 'synthetic-bootstrap', TEE_CONTROL_BOOTSTRAP: encoded };
+    assert.throws(() => decodeControlEnvironment(invalid)); assert.deepEqual(invalid, {});
+  }
+});
+
+test('explicit S3 control configuration fixes the private credentials file and preserves KMS epochs', () => {
+  const raw = sealedControlS3(); raw.settings.backup.rootEpoch = 5; raw.settings.backup.appEpoch = 7;
+  const value = validateSealedControlConfiguration(raw);
+  const config = controlConfiguration(value, `${CONTROL_STATE_PATH}/private/generation`, { certificatePath: `${CONTROL_STATE_PATH}/tls/cert.pem`, keyPath: `${CONTROL_STATE_PATH}/tls/key.pem` });
+  assert.equal(config.backup.kind, 's3'); assert(config.backup.kind === 's3');
+  assert.equal(config.backup.credentialsPath, `${CONTROL_STATE_PATH}/private/generation/backup-s3.json`);
+  assert.equal(config.backup.endpoint, 'https://s3.synthetic.example'); assert.equal(config.backup.region, 'us-east-1');
+  assert.equal(config.backup.rootEpoch, 5); assert.equal(config.backup.appEpoch, 7);
+  assert.equal(Object.hasOwn(config.backup, 'root'), false); assert.equal(Object.hasOwn(config.backup, 'mountPoint'), false);
+  config.backup.credentialsPath = `${CONTROL_STATE_PATH}/packages/agent-readable-credentials.json`;
+  assert.throws(() => validateControlConfiguration(config, `${CONTROL_STATE_PATH}/private/generation/control.json`), { code: 'CONTROL_PATH' });
+});
+
+test('S3 is never inferred from credentials or allowed to hide filesystem or ambient-credential settings', () => {
+  for (const change of [
+    (value: SealedControlConfiguration) => { delete value.credentials.backupS3; },
+    (value: SealedControlConfiguration) => { Object.assign(value.credentials.backupS3!, { AWS_PROFILE: 'ambient' }); },
+    (value: SealedControlConfiguration) => { value.credentials.backupS3!.AWS_SECRET_ACCESS_KEY = ''; },
+    (value: SealedControlConfiguration) => { Object.assign(value.settings.backup, { credentialsPath: '/tmp/other.json' }); },
+    (value: SealedControlConfiguration) => { Object.assign(value.settings.backup, { mountPoint: '/tmp/substitute' }); },
+    (value: SealedControlConfiguration) => { Object.assign(value.settings.backup, { endpoint: 'https://user:password@s3.synthetic.example' }); },
+    (value: SealedControlConfiguration) => { Object.assign(value.settings.backup, { prefix: '../other-tenant' }); },
+    (value: SealedControlConfiguration) => { Object.assign(value.settings.backup, { maxPages: 10001 }); },
+    (value: SealedControlConfiguration) => { Object.assign(value.settings.backup, { kind: 'unknown' }); },
+  ]) { const value = sealedControlS3(); change(value); assert.throws(() => validateSealedControlConfiguration(value)); }
+  const directory = sealedControl(); directory.credentials.backupS3 = sealedControlS3().credentials.backupS3!;
+  assert.throws(() => validateSealedControlConfiguration(directory));
+});
+
+for (const [name, change] of [
+  ['different root pin', (v: SealedControlConfiguration) => { v.tlsRootSpkiSha256 = 'ff'.repeat(32); }],
+  ['different KMS public key', (v: SealedControlConfiguration) => { v.documents.release.keyProviderId = 'dd'.repeat(32); }],
+  ['unbounded readiness timeout', (v: SealedControlConfiguration) => { v.settings.readiness.evidenceTimeoutMs = 120001; }],
+  ['unbounded inventory timeout', (v: SealedControlConfiguration) => { v.settings.phala.inventory.timeoutMs = 120001; }],
+  ['missing inference concurrency', (v: SealedControlConfiguration) => { delete v.documents.inferencePolicy.limits.maxConcurrentRequests; }],
+  ['incompatible model context', (v: SealedControlConfiguration) => { v.documents.workerTemplate.modelProfiles.confidential!.contextTokens = 8193; }],
+  ['different runtime release', (v: SealedControlConfiguration) => { v.documents.release.imageDigest = `sha256:${'99'.repeat(32)}`; }],
+  ['hidden private path override', (v: SealedControlConfiguration) => { Object.assign(v.settings.phala, { apiKeyPath: '/tmp/other' }); }],
+  ['hidden backup path override', (v: SealedControlConfiguration) => { Object.assign(v.settings.backup, { root: '/tmp/pretend-backup' }); }],
+  ['malformed tenant token', (v: SealedControlConfiguration) => { v.documents.tenants.tenants[0]!.token = 'short'; }],
+  ['public verifier', (v: SealedControlConfiguration) => { v.settings.readiness.verifierOrigin = 'https://other.example'; }],
+  ['credential newline', (v: SealedControlConfiguration) => { v.credentials.phalaApiKey += '\n'; }],
+  ['extra worker environment', (v: SealedControlConfiguration) => { v.documents.phalaTemplate.environmentKeys = ['TEE_BOOTSTRAP_ID','TEE_WORKER_BOOTSTRAP','UNREVIEWED']; }],
+  ['different measured manifest', (v: SealedControlConfiguration) => { v.documents.phalaTemplate.appCompose!.public_logs = true; }],
+] as const) test(`control envelope rejects ${name} without side effects`, () => {
+  const value = sealedControl(); change(value); assert.throws(() => validateSealedControlConfiguration(value));
+});

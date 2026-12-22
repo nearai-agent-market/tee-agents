@@ -21,6 +21,7 @@ import { validatePoolRelease, type PoolRelease, type ReadinessOptions } from '..
 import type { EvidenceAttester } from '../providers/evidence.ts';
 import { createControlService } from './control.ts';
 import { closeTrustedServer, createWorkerPeerAuthenticator, type ServiceTlsIdentity } from './tls.ts';
+import { validateControlBootstrapReceipt, type ControlBootstrapReceipt } from './control-health.ts';
 
 export interface ControlBootstrapOptions {
   store: ControlStore;
@@ -39,6 +40,7 @@ export interface ControlBootstrapOptions {
   identity: ServiceTlsIdentity;
   certificatePath: string;
   dstackEndpoint: string;
+  bootstrapReceipt?: ControlBootstrapReceipt;
   modelProfiles: ReadonlySet<string>;
   inference: RequestListener;
   market: RequestListener;
@@ -52,6 +54,7 @@ export interface ControlBootstrapOptions {
 
 /** Single durable control owner. No source, paths or account credentials are supplied by agents. */
 export function createControlBootstrap(options: ControlBootstrapOptions, attester?: EvidenceAttester) {
+  const bootstrapReceipt = options.bootstrapReceipt === undefined ? undefined : validateControlBootstrapReceipt(options.bootstrapReceipt);
   invariant(options.store.mode === 'phala' && options.provider.mode === 'phala', 'DEPLOYMENT_REQUIRED', 'Remote service composition requires Phala adapters.');
   validatePoolRelease(options.release);
   invariant(options.registry.imageDigest === options.release.imageDigest && options.modelProfiles.size > 0, 'RUNTIME_RELEASE_REQUIRED', 'Registry and approved worker release must agree.');
@@ -150,6 +153,7 @@ export function createControlBootstrap(options: ControlBootstrapOptions, atteste
     })().finally(() => { tickRunning = undefined; }); return tickRunning;
   };
   const server = createControlService({ identity: options.identity, certificatePath: options.certificatePath, dstackEndpoint: options.dstackEndpoint, verifyBackup,
+    ...(bootstrapReceipt === undefined ? {} : { bootstrapReceipt }),
     inference: options.inference, market: options.market, packages: packages.handler, checkpoints: transfer.handler,
     ...(options.requestTimeoutMs === undefined ? {} : { requestTimeoutMs: options.requestTimeoutMs }),
     api: { store, auth: options.auth, content: options.content, locks,

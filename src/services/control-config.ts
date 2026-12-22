@@ -9,6 +9,14 @@ import type { MarketLimits } from '../market/types.ts';
 import type { CheckpointLimits } from '../storage/checkpoints.ts';
 import { DstackVerifier } from '../providers/attestation.ts';
 import { readPrivateJson } from './config-file.ts';
+import { S3BackupRepository } from '../backup/s3.ts';
+
+export interface ControlBackupCommon { rootEpoch: number; appEpoch: number; binary: string; timeoutMs: number; maxParallel: number }
+export interface ControlS3Location { endpoint: string; bucket: string; prefix: string; region: string; pageSize: number; maxPages: number; maxEntries: number }
+export type ControlBackupConfiguration = ControlBackupCommon & (
+  { kind?: 'directory'; root: string; mountPoint: string } |
+  ({ kind: 's3'; credentialsPath: string } & ControlS3Location)
+);
 
 export interface ControlConfiguration {
   version: 1;
@@ -23,7 +31,7 @@ export interface ControlConfiguration {
   phala: { apiKeyPath: string; workspace: string; templatePath: string; routing: InstanceRoutingPolicy; apiTimeoutMs: number; provisionTimeoutMs: number; inventory: InventoryOptions };
   bootstrap: { templatePath: string; pinnedKmsSigningKey: string; keyEvidence: 'timestamp-v1' | 'legacy-pinned-root'; timeoutMs: number };
   pool: PoolConfig;
-  backup: { root: string; mountPoint: string; rootEpoch: number; appEpoch: number; binary: string; timeoutMs: number; maxParallel: number };
+  backup: ControlBackupConfiguration;
   inference: { apiKeyPath: string; policyPath: string };
   market: { tokenPath: string; policyPath: string; limits: MarketLimits; uploadOrigins: string[]; downloadOrigins: string[] };
   limits: { contentBytes: number; gatewayRecordBytes: number; gatewayThreadBytes: number; checkpoint: CheckpointLimits };
@@ -48,19 +56,27 @@ export function validateControlConfiguration(raw: unknown, configPath: string): 
   fields(raw.phala, ['apiKeyPath', 'workspace', 'templatePath', 'routing', 'apiTimeoutMs', 'provisionTimeoutMs', 'inventory']);
   fields(raw.bootstrap, ['templatePath', 'pinnedKmsSigningKey', 'keyEvidence', 'timeoutMs']);
   fields(raw.pool, ['maxLive', 'desiredReady'], ['maxProvisionConcurrency', 'maxReadinessConcurrency', 'maxDestroyConcurrency', 'maxProvisionAttempts', 'maxReadinessAttempts', 'maxDestroyAttempts', 'retryBaseMs', 'retryMaxMs', 'inventoryMaxAgeMs', 'readinessRefreshAheadMs', 'discoveryTimeoutMs', 'operationRecoveryDelayMs']);
-  fields(raw.backup, ['root', 'mountPoint', 'rootEpoch', 'appEpoch', 'binary', 'timeoutMs', 'maxParallel']);
+  const backupFields = ['rootEpoch', 'appEpoch', 'binary', 'timeoutMs', 'maxParallel'];
+  invariant(raw.backup && typeof raw.backup === 'object' && !Array.isArray(raw.backup), 'CONTROL_CONFIG', 'Explicit backup configuration is required.');
+  if ('kind' in raw.backup && raw.backup.kind === 's3') fields(raw.backup, [...backupFields, 'kind', 'credentialsPath', 'endpoint', 'bucket', 'prefix', 'region', 'pageSize', 'maxPages', 'maxEntries']);
+  else { fields(raw.backup, [...backupFields, 'root', 'mountPoint'], ['kind']); invariant(raw.backup.kind === undefined || raw.backup.kind === 'directory', 'CONTROL_CONFIG', 'Unsupported backup backend.'); }
   fields(raw.inference, ['apiKeyPath', 'policyPath']);
   fields(raw.market, ['tokenPath', 'policyPath', 'limits', 'uploadOrigins', 'downloadOrigins']);
   fields(raw.market.limits, ['maxArtifactBytes', 'maxReportBytes', 'operationTimeoutMs', 'maxConcurrentOperations', 'maxDiscoveryPages']);
   fields(raw.limits, ['contentBytes', 'gatewayRecordBytes', 'gatewayThreadBytes', 'checkpoint']);
   fields(raw.limits.checkpoint, ['maxFiles', 'maxBytes', 'maxFileBytes', 'maxDepth', 'maxManifestBytes']);
   const config = structuredClone(raw) as unknown as ControlConfiguration;
-  const roots = [...Object.values(config.paths), config.backup.root].map(canonicalPath);
+  const roots = [...Object.values(config.paths), ...(config.backup.kind === 's3' ? [] : [config.backup.root])].map(canonicalPath);
   invariant(roots.every((value, index) => roots.slice(index + 1).every(other => !contains(value, other) && !contains(other, value))), 'CONTROL_PATH', 'State, packages, checkpoints, journals and backup require separate roots.');
-  const protectedPaths = [configPath, config.certificatePath, config.privateKeyPath, config.tenantCredentialsPath, config.releasePath, config.readiness.caPath, config.phala.apiKeyPath, config.phala.templatePath, config.bootstrap.templatePath, config.inference.apiKeyPath, config.inference.policyPath, config.market.tokenPath, config.market.policyPath, config.backup.binary].map(canonicalPath);
+  const protectedPaths = [configPath, config.certificatePath, config.privateKeyPath, config.tenantCredentialsPath, config.releasePath, config.readiness.caPath, config.phala.apiKeyPath, config.phala.templatePath, config.bootstrap.templatePath, config.inference.apiKeyPath, config.inference.policyPath, config.market.tokenPath, config.market.policyPath, config.backup.binary, ...(config.backup.kind === 's3' ? [config.backup.credentialsPath] : [])].map(canonicalPath);
   invariant(protectedPaths.every(value => roots.every(root => !contains(root, value))), 'CONTROL_PATH', 'Credentials, configuration and executables cannot live in mutable data roots.');
-  canonicalPath(config.backup.mountPoint);
-  invariant(contains(config.backup.mountPoint, config.backup.root), 'BACKUP_MOUNT', 'Backup storage must be under its explicit mounted root.');
+  if (config.backup.kind === 's3') {
+    // Constructor validation is pure; no SDK client, network or credentials lookup.
+    new S3BackupRepository({ ...config.backup, environment: { AWS_ACCESS_KEY_ID: 'validation-only', AWS_SECRET_ACCESS_KEY: 'validation-only' } });
+  } else {
+    canonicalPath(config.backup.mountPoint);
+    invariant(contains(config.backup.mountPoint, config.backup.root), 'BACKUP_MOUNT', 'Backup storage must be under its explicit mounted root.');
+  }
   canonicalPath(config.dstackEndpoint);
   invariant(config.dstackEndpoint === '/var/run/dstack.sock', 'DSTACK_SOCKET_REQUIRED', 'Use the measured local dstack Unix socket.');
   positiveInteger(config.port, 65535); invariant(config.port > 1024, 'CONTROL_CONFIG', 'Use an unprivileged listener.');
@@ -80,13 +96,15 @@ export async function readControlConfiguration(path: string): Promise<ControlCon
 
 /** Checks a real separate filesystem mount; its operational failure domain still needs recovery evidence. */
 export async function prepareControlDirectories(config: ControlConfiguration): Promise<void> {
-  const mount = canonicalPath(config.backup.mountPoint);
-  invariant(await realpath(mount) === mount, 'BACKUP_MOUNT', 'Backup mount cannot contain links.');
-  const entries = (await readFile('/proc/self/mountinfo', 'utf8')).split('\n').map(line => line.split(' '));
-  const found = entries.find(parts => parts[4]?.replace(/\\([0-7]{3})/g, (_match, octal: string) => String.fromCharCode(parseInt(octal, 8))) === mount);
-  const filesystem = found?.[found.indexOf('-') + 1];
-  invariant(found && filesystem && !['tmpfs', 'ramfs', 'overlay'].includes(filesystem), 'BACKUP_MOUNT', 'The explicit persistent backup mount is not mounted.');
-  for (const root of [...Object.values(config.paths), config.backup.root]) {
+  if (config.backup.kind !== 's3') {
+    const mount = canonicalPath(config.backup.mountPoint);
+    invariant(await realpath(mount) === mount, 'BACKUP_MOUNT', 'Backup mount cannot contain links.');
+    const entries = (await readFile('/proc/self/mountinfo', 'utf8')).split('\n').map(line => line.split(' '));
+    const found = entries.find(parts => parts[4]?.replace(/\\([0-7]{3})/g, (_match, octal: string) => String.fromCharCode(parseInt(octal, 8))) === mount);
+    const filesystem = found?.[found.indexOf('-') + 1];
+    invariant(found && filesystem && !['tmpfs', 'ramfs', 'overlay'].includes(filesystem), 'BACKUP_MOUNT', 'The explicit persistent backup mount is not mounted.');
+  }
+  for (const root of [...Object.values(config.paths), ...(config.backup.kind === 's3' ? [] : [config.backup.root])]) {
     await mkdir(root, { recursive: true, mode: 0o700 });
     invariant(await realpath(root) === root, 'CONTROL_PATH', 'Trusted roots cannot contain links.');
     const handle = await open(root, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
@@ -95,8 +113,10 @@ export async function prepareControlDirectories(config: ControlConfiguration): P
     const parent = await open(dirname(root), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
     try { await parent.sync(); } finally { await parent.close(); }
   }
-  const backupDevice = (await stat(config.backup.root)).dev;
-  invariant((await Promise.all(Object.values(config.paths).map(path => stat(path)))).every(primary => primary.dev !== backupDevice), 'BACKUP_MOUNT', 'Backup must use a separate mounted filesystem from all primary state roots.');
+  if (config.backup.kind !== 's3') {
+    const backupDevice = (await stat(config.backup.root)).dev;
+    invariant((await Promise.all(Object.values(config.paths).map(path => stat(path)))).every(primary => primary.dev !== backupDevice), 'BACKUP_MOUNT', 'Backup must use a separate mounted filesystem from all primary state roots.');
+  }
   // SQLite must not follow pre-existing files supplied outside the trusted owner.
   for (const file of [join(config.paths.state, 'control.db'), join(config.paths.gateway, 'gateway.db')]) {
     for (const suffix of ['', '-wal', '-shm']) {

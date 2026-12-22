@@ -18,6 +18,8 @@ import { WorkerAuthorityClient } from '../../src/worker/authority-client.ts';
 import { createControlBootstrap } from '../../src/services/control-bootstrap.ts';
 import { ReadinessProof } from '../../src/pool/readiness.ts';
 import { channelReportData } from '../../src/providers/attestation.ts';
+import { connectVerifiedDestination } from '../../src/providers/channel.ts';
+import { assertControlBootstrapHealth, type ControlBootstrapReceipt } from '../../src/services/control-health.ts';
 import type { CheckpointRef } from '../../src/core/contracts.ts';
 import { release, verdict } from '../pool/fixtures.ts';
 
@@ -42,7 +44,7 @@ function bundle(profile = 'confidential') {
     { path: 'AGENT.md', content: Buffer.from('Synthetic bootstrap agent instructions.').toString('base64'), executable: false },
   ] };
 }
-async function fixture(t: TestContext, options: { beforeInventory?: () => Promise<void>; failBackup?: boolean } = {}) {
+async function fixture(t: TestContext, options: { beforeInventory?: () => Promise<void>; failBackup?: boolean; bootstrapReceipt?: ControlBootstrapReceipt } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'tee-control-bootstrap-'));
   const store = new ControlStore({ path: join(directory, 'control.db'), authorityDirectory: join(directory, 'authority'), mode: 'phala' });
   const content = new ThreadContentStore(join(directory, 'content')), registry = new PackageRegistry(join(directory, 'packages'), release.imageDigest), files = new FileCheckpointStore(join(directory, 'snapshots'));
@@ -74,6 +76,7 @@ async function fixture(t: TestContext, options: { beforeInventory?: () => Promis
   assert(await store.pool.markReady(booting.id, booting.revision, proof));
   const lease = store.allocate(scope);
   const control = createControlBootstrap({ store, content, registry, files, backups, stagingDirectory: join(directory, 'staging'),
+    ...(options.bootstrapReceipt === undefined ? {} : { bootstrapReceipt: options.bootstrapReceipt }),
     auth: new TenantAuthenticator([{ tenantId: 'tenant', token: tenantToken }, { tenantId: 'foreign', token: foreignToken }]),
     provider: { mode: 'phala', provision: async () => { throw new Error('No synthetic provisioning expected'); }, destroy: async workerId => { events.push('destroy'); destroyed.push(workerId); } },
     pool: { tick: async () => { events.push('pool'); return { mode: 'active', live: 1, ready: 0, pending: 0, quarantined: 0, capacity: 'available', events: [] }; }, close: async () => { events.push('pool-close'); } },
@@ -117,6 +120,30 @@ test('assembled control routes API, scoped gateways and worker source while pres
   f.store.beginDeletion(f.scope);
   await assert.rejects(client.assertLease(f.lease), { code: 'THREAD_DELETED' });
   assert.equal((await f.request('/v1/worker-package', { worker: true, body: source })).body.error.code, 'THREAD_DELETED');
+});
+
+test('verified control health publishes only the immutable sealed receipt over the attested TLS channel', async t => {
+  const receipt = { bootstrapId: 'synthetic-control-bootstrap', environmentDigest: '12'.repeat(32), instanceId: 'ee'.repeat(20) }, expected = { ...receipt };
+  const f = await fixture(t, { bootstrapReceipt: receipt });
+  receipt.bootstrapId = 'changed-after-startup'; receipt.environmentDigest = '34'.repeat(32);
+  const { clientIdentity: _workerIdentity, ...publicConnection } = f.connection;
+  const channel = await connectVerifiedDestination({ ...publicConnection, maxResponseBytes: 16 * 1024 }); t.after(() => channel.close());
+  const response = await channel.request('/v1/health'); assert.equal(response.status, 200); assert.equal(response.headers.get('cache-control'), 'no-store');
+  const health = await response.json();
+  assert.deepEqual(health, { schema: 'tee-agents/control-health@1', ...expected });
+  assert.equal(channel.identity.instanceId, expected.instanceId); assertControlBootstrapHealth(health, expected);
+  for (const mismatch of [{ ...expected, bootstrapId: 'other' }, { ...expected, environmentDigest: '56'.repeat(32) }, { ...expected, instanceId: 'ff'.repeat(20) }]) assert.throws(() => assertControlBootstrapHealth(health, mismatch), { code: 'CONTROL_BOOTSTRAP_OBSERVATION' });
+  assert.equal(JSON.stringify(health).includes(tenantToken), false); assert.equal(JSON.stringify(health).includes(f.scope.threadId), false); assert.equal(JSON.stringify(health).includes(f.directory), false);
+  const body = await channel.request('/v1/health', { body: 'synthetic confidential input' }); assert.equal(body.status, 400);
+  const post = await channel.request('/v1/health', { method: 'POST' }); assert.equal(post.status, 400);
+  assert.equal((await channel.request('/v1/health?include=config')).status, 401);
+});
+
+test('unsealed manual control startup does not invent a bootstrap receipt', async t => {
+  const f = await fixture(t);
+  const result = await f.request('/v1/health', { method: 'GET' });
+  assert.equal(result.status, 503); assert.equal(result.body.error.code, 'CONTROL_BOOTSTRAP_UNAVAILABLE');
+  assert.deepEqual((await f.request('/healthz', { method: 'GET' })).body, { status: 'ok', mode: 'phala' });
 });
 
 test('assembled checkpoint authority rejects invented backup receipts and accepts only trusted transfer durability', async t => {

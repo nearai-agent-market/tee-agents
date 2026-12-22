@@ -31,7 +31,7 @@ test('missing policies, credential paths under agent data, overlapping roots and
     (value: ControlConfiguration) => { value.phala.apiKeyPath = '/data/packages/source/key'; },
     (value: ControlConfiguration) => { value.privateKeyPath = '/data/checkpoints/tls.key'; },
     (value: ControlConfiguration) => { value.paths.transferStaging = '/data/checkpoints/staging'; },
-    (value: ControlConfiguration) => { value.backup.root = '/data/checkpoints'; },
+    (value: ControlConfiguration) => { assert(value.backup.kind !== 's3'); value.backup.root = '/data/checkpoints'; },
     (value: ControlConfiguration) => { value.backup.rootEpoch = -1; },
     (value: ControlConfiguration) => { value.readiness.verifierOrigin = 'http://untrusted.example'; },
     (value: ControlConfiguration) => { value.pool.desiredReady = 6; },

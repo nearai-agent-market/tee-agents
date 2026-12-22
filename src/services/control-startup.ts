@@ -9,6 +9,7 @@ import { ThreadContentStore } from '../control/content.ts';
 import { PackageRegistry } from '../build/registry.ts';
 import { FileCheckpointStore } from '../storage/checkpoints.ts';
 import { DirectoryBackupRepository, DstackBackupKeys, ResticBackups } from '../backup/restic.ts';
+import { S3BackupRepository, type S3BackupEnvironment } from '../backup/s3.ts';
 import { WarmPoolController } from '../pool/controller.ts';
 import { validatePoolRelease, type PoolRelease, type ReadinessOptions } from '../pool/readiness.ts';
 import { createPhalaApi, FileProvisionJournal, PhalaWorkerProvider, type PhalaTemplate } from '../providers/phala.ts';
@@ -27,6 +28,7 @@ import { AssignmentPolicy } from './gateway-policy.ts';
 import { GatewayRecords } from './gateway-records.ts';
 import { validateWorkerTemplate } from './worker-config.ts';
 import { admitGatewayCapability, assertGatewayLeaseActive } from './gateway-authorization.ts';
+import { validateControlBootstrapReceipt, type ControlBootstrapReceipt } from './control-health.ts';
 
 const onError = (error: unknown) => { process.stderr.write(`Control service: ${publicError(error).code}\n`); };
 async function secret(path: string): Promise<string> {
@@ -41,7 +43,8 @@ function capability(request: IncomingMessage): string {
 }
 
 /** Real adapters only. Calling this function admits live cloud work after startup; tests never call it. */
-export async function startControl(configPath: string) {
+export async function startControl(configPath: string, receipt?: ControlBootstrapReceipt) {
+  const bootstrapReceipt = receipt === undefined ? undefined : validateControlBootstrapReceipt(receipt);
   process.umask(0o077);
   const config = await readControlConfiguration(configPath);
   const [certificate, key, ca, tenantFile, releaseFile, phalaTemplate, workerTemplateFile, inferencePolicyFile, assignmentFile, phalaKey, nearKey, marketToken] = await Promise.all([
@@ -49,6 +52,9 @@ export async function startControl(configPath: string) {
     readPrivateJson(config.tenantCredentialsPath), readPrivateJson(config.releasePath), readPrivateJson(config.phala.templatePath), readPrivateJson(config.bootstrap.templatePath),
     readPrivateJson(config.inference.policyPath), readPrivateJson(config.market.policyPath), secret(config.phala.apiKeyPath), secret(config.inference.apiKeyPath), secret(config.market.tokenPath),
   ]);
+  const backupRepository = config.backup.kind === 's3'
+    ? new S3BackupRepository({ ...config.backup, environment: await readPrivateJson(config.backup.credentialsPath) as unknown as S3BackupEnvironment })
+    : new DirectoryBackupRepository(config.backup.root);
   const workerTemplate = validateWorkerTemplate(workerTemplateFile);
   const release = validatePoolRelease(releaseFile as unknown as PoolRelease);
   invariant(Object.hasOwn(object(inferencePolicyFile.limits), 'maxConcurrentRequests'), 'INFERENCE_POLICY', 'Control startup requires explicit inference concurrency.');
@@ -150,8 +156,9 @@ export async function startControl(configPath: string) {
         return found === undefined ? undefined : { ...found, bootstrapId: result.bootstrapId, environmentDigest: result.environmentDigest };
       },
     });
-    const backups = new ResticBackups({ repository: new DirectoryBackupRepository(config.backup.root), keys: new DstackBackupKeys({ socket: config.dstackEndpoint, rootEpoch: config.backup.rootEpoch, appEpoch: config.backup.appEpoch }), binary: config.backup.binary, timeoutMs: config.backup.timeoutMs, maxParallel: config.backup.maxParallel });
+    const backups = new ResticBackups({ repository: backupRepository, keys: new DstackBackupKeys({ socket: config.dstackEndpoint, rootEpoch: config.backup.rootEpoch, appEpoch: config.backup.appEpoch }), binary: config.backup.binary, timeoutMs: config.backup.timeoutMs, maxParallel: config.backup.maxParallel });
     service = createControlBootstrap({ store, auth, content: new ThreadContentStore(config.paths.content, config.limits.contentBytes), registry: new PackageRegistry(config.paths.packages, release.imageDigest), files: new FileCheckpointStore(config.paths.checkpoints, { limits: config.limits.checkpoint }), backups, stagingDirectory: config.paths.transferStaging,
+      ...(bootstrapReceipt === undefined ? {} : { bootstrapReceipt }),
       provider, pool, refreshInventory: async () => { const result = await inventory.observe(lifetime.signal); invariant(result.complete, 'POOL_INVENTORY_UNKNOWN', 'Complete account inventory is required before provisioning.'); },
       release, readiness, identity: { cert: certificate, key }, certificatePath: config.certificatePath, dstackEndpoint: config.dstackEndpoint, modelProfiles: new Set(Object.keys(profiles)), inference: inferenceHandler, market: market.handler,
       removeGatewayState: scope => durable.removeThread(scope), onError, schedulerIntervalMs: config.schedulerIntervalMs, idleTimeoutMs: config.idleTimeoutMs, requestTimeoutMs: config.requestTimeoutMs,

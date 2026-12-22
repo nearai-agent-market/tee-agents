@@ -28,7 +28,7 @@ export interface BackupRepository {
   /** One repository per thread. Credentials must be environment entries, never URL userinfo. */
   location(scope: ThreadScope): Promise<{ repository: string; environment: Record<string, string> }>;
   /** Remove the complete thread prefix and confirm absence, including retained object versions. */
-  purgeAndConfirm(scope: ThreadScope): Promise<void>;
+  purgeAndConfirm(scope: ThreadScope, deletionGuard: OperationGuard): Promise<void>;
 }
 /** Local integration adapter. Production uses an independently backed durable mount or object backend. */
 export class DirectoryBackupRepository implements BackupRepository {
@@ -36,10 +36,13 @@ export class DirectoryBackupRepository implements BackupRepository {
   constructor(root: string) { invariant(isAbsolute(root), 'BACKUP_PATH', 'Backup root must be absolute.'); this.root = resolve(root); }
   private path(scope: ThreadScope): string { return join(this.root, identifier(scope.tenantId), identifier(scope.threadId)); }
   async location(scope: ThreadScope) { return { repository: this.path(scope), environment: {} }; }
-  async purgeAndConfirm(scope: ThreadScope): Promise<void> {
-    const target = this.path(scope); await rm(target, { recursive: true, force: true });
+  async purgeAndConfirm(scope: ThreadScope, guard?: OperationGuard): Promise<void> {
+    const target = this.path(scope);
+    if (guard) { await guard.assertActive(); guard.signal.throwIfAborted(); }
+    await rm(target, { recursive: true, force: true });
     try { await lstat(target); throw new PlatformError('BACKUP_DELETE_PENDING', 'Backup removal is not confirmed.', 503); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    if (guard) { await guard.assertActive(); guard.signal.throwIfAborted(); }
   }
 }
 export interface BackupReceipt extends ThreadScope { snapshotId: string; sourcePath: string; format: 1 }
@@ -74,7 +77,7 @@ export class ResticBackups {
     this.timeoutMs = options.timeoutMs ?? 300_000; this.maxParallel = options.maxParallel ?? 4;
     invariant(Number.isSafeInteger(this.timeoutMs) && this.timeoutMs > 0 && this.timeoutMs <= 3_600_000 && Number.isSafeInteger(this.maxParallel) && this.maxParallel > 0 && this.maxParallel <= 50, 'BACKUP_LIMIT', 'Invalid backup limits.');
   }
-  private async operation<T>(scope: ThreadScope, guard: OperationGuard, action: (command: (args: string[], allowed?: number[]) => Promise<RunResult>) => Promise<T>): Promise<T> {
+  private async operation<T>(scope: ThreadScope, guard: OperationGuard, action: (command: (args: string[], allowed?: number[]) => Promise<RunResult>, operationGuard: OperationGuard) => Promise<T>): Promise<T> {
     return this.locks.run(scope, async () => {
       invariant(this.active < this.maxParallel, 'BACKUP_CAPACITY', 'Backup capacity is exhausted.', 429); this.active++;
       try {
@@ -87,13 +90,16 @@ export class ResticBackups {
         invariant(Object.keys(target.environment).every(key => allowedEnvironment.includes(key)), 'BACKUP_ENVIRONMENT', 'Unapproved backup environment field.');
         const environment = { ...target.environment, RESTIC_PASSWORD: password, RESTIC_REPOSITORY: target.repository };
         const signal = AbortSignal.any([guard.signal, AbortSignal.timeout(this.timeoutMs)]);
+        const operationGuard = { signal, assertActive: async () => { signal.throwIfAborted(); await guard.assertActive(); signal.throwIfAborted(); } };
+        // Keep the restic and purge clients on the same explicit HTTPS endpoint.
+        const backendOptions = target.repository.startsWith('s3:https://') ? ['-o', 's3.bucket-lookup=path', '-o', 's3.disable-dualstack=true'] : [];
         const command = async (args: string[], allowed = [0]) => {
-          signal.throwIfAborted(); await guard.assertActive();
-          const result = await this.run(['--json', '--no-cache', ...args], environment, signal);
+          await operationGuard.assertActive();
+          const result = await this.run(['--json', '--no-cache', ...backendOptions, ...args], environment, signal);
           invariant(allowed.includes(result.code), 'BACKUP_FAILED', `Backup command failed (${result.code}); content is preserved.`, 503);
           signal.throwIfAborted(); await guard.assertActive(); return result;
         };
-        return await action(command);
+        return await action(command, operationGuard);
       } finally { this.active--; }
     });
   }
@@ -119,7 +125,7 @@ export class ResticBackups {
     await this.operation(scope, guard, async command => { await command(['restore', `${receipt.snapshotId}:${receipt.sourcePath}`, '--target', target, '--verify']); });
   }
   async removeThread(scope: ThreadScope, deletionGuard: OperationGuard): Promise<void> {
-    await this.operation(scope, deletionGuard, async command => {
+    await this.operation(scope, deletionGuard, async (command, operationGuard) => {
       const result = await command(['snapshots'], [0, 10]);
       if (result.code !== 10) {
         const snapshots = JSON.parse(result.output) as { id: string }[];
@@ -129,8 +135,9 @@ export class ResticBackups {
         const remaining = JSON.parse((await command(['snapshots'])).output) as unknown[];
         invariant(Array.isArray(remaining) && remaining.length === 0, 'BACKUP_DELETE_PENDING', 'Backup snapshots still exist.', 503);
       }
-      await deletionGuard.assertActive(); deletionGuard.signal.throwIfAborted();
-      await this.repository.purgeAndConfirm(scope);
+      await operationGuard.assertActive();
+      await this.repository.purgeAndConfirm(scope, operationGuard);
+      await operationGuard.assertActive();
     });
   }
 }
