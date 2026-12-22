@@ -30,7 +30,7 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
     async start(path, receipt) {
       assert(receipt); assert(Object.isFrozen(receipt)); calls.receipts.push(receipt);
       calls.started.push(path); published = await readControlConfiguration(path);
-      const files = await readdir(dirname(path)); assert.equal(files.length, published.backup.kind === 's3' ? 12 : 11);
+      const files = await readdir(dirname(path)); assert.equal(files.length, (published.backup.kind === 's3' ? 12 : 11) + (published.operatorTokenPath ? 1 : 0));
       for (const file of files) { const metadata = await stat(join(dirname(path), file)); assert(metadata.isFile()); assert.equal(metadata.mode & 0o777, 0o600); }
       assert.equal((await readdir(join(root, 'private'))).some(name => name.startsWith('.preparing-')), false);
       return { server: createServer(), shutdownTimeoutMs: 1000, async close() { calls.closed++; } };
@@ -54,6 +54,26 @@ test('materializes a complete immutable private generation before service start 
   assert.equal(JSON.parse(receipt).environmentDigest, control.environmentDigest);
   assert.deepEqual(f.calls.receipts, [{ bootstrapId: control.bootstrapId, environmentDigest: control.environmentDigest, instanceId: control.instanceId }]);
   assert.equal((await stat(dirname(f.calls.started[0]!))).mode & 0o777, 0o700);
+});
+
+test('optional operator credential is published privately and excluded from config and bootstrap receipts', async t => {
+  const f = await fixture(t), input = sealedControlS3(); input.credentials.operatorToken = 'synthetic-operator-only-credential-'.repeat(2);
+  const env = controlEnvironment(input), control = await startSealedControl(env, f.trusted); t.after(() => control.close());
+  const config = f.config(); assert(config.operatorTokenPath);
+  assert.equal(config.operatorTokenPath, join(dirname(f.calls.started[0]!), 'operator-token'));
+  assert.equal(await readFile(config.operatorTokenPath, 'utf8'), input.credentials.operatorToken);
+  assert.equal((await stat(config.operatorTokenPath)).mode & 0o777, 0o600);
+  assert.equal((await readFile(f.calls.started[0]!, 'utf8')).includes(input.credentials.operatorToken), false);
+  assert.equal(JSON.stringify(f.calls.receipts).includes(input.credentials.operatorToken), false);
+  assert.equal((await readFile(join(f.root, 'bootstrap-binding/binding.json'), 'utf8')).includes(input.credentials.operatorToken), false);
+  assert.deepEqual(env, { RETAINED_PUBLIC_FIELD: 'public' });
+});
+
+test('reused operator credential is rejected before private directories, identity, or account effects', async t => {
+  const f = await fixture(t), input = sealedControl(); input.credentials.operatorToken = input.documents.tenants.tenants[0]!.token;
+  await assert.rejects(startSealedControl(controlEnvironment(input), f.trusted), { code: 'OPERATOR_CONFIG' });
+  assert.deepEqual(await readdir(f.root), []);
+  assert.equal(f.calls.prepared, 0); assert.equal(f.calls.info, 0); assert.equal(f.calls.identity, 0); assert.equal(f.calls.started.length, 0);
 });
 
 test('same sealed environment restarts with a fresh identity and immutable generation; changed state is refused', async t => {

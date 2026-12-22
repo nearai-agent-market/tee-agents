@@ -22,6 +22,9 @@ import type { EvidenceAttester } from '../providers/evidence.ts';
 import { createControlService } from './control.ts';
 import { closeTrustedServer, createWorkerPeerAuthenticator, type ServiceTlsIdentity } from './tls.ts';
 import { validateControlBootstrapReceipt, type ControlBootstrapReceipt } from './control-health.ts';
+import { createOperatorHandler, OperatorPoolService, type OperatorAuthenticator } from '../control/operator.ts';
+import { createOperatorCheckpointHandler } from '../control/operator-checkpoints.ts';
+import type { PhalaTemplate, ProvisionJournal } from '../providers/phala.ts';
 
 export interface ControlBootstrapOptions {
   store: ControlStore;
@@ -33,6 +36,7 @@ export interface ControlBootstrapOptions {
   stagingDirectory: string;
   provider: WorkerProvider;
   pool: Pick<WarmPoolController, 'tick' | 'close'>;
+  operator?: { auth: OperatorAuthenticator; journal: ProvisionJournal; template: PhalaTemplate; assignments?: RequestListener };
   /** Complete account inventory, including external CVMs, must be refreshed before provisioning. */
   refreshInventory(): Promise<void>;
   release: PoolRelease;
@@ -62,6 +66,12 @@ export function createControlBootstrap(options: ControlBootstrapOptions, atteste
   const idleTimeout = positiveInteger(options.idleTimeoutMs ?? 600_000, 86_400_000);
   const profiles = new Set(options.modelProfiles), locks = new ThreadLocks();
   const lifetime = new AbortController(); let closing = false;
+  let operator: RequestListener | undefined;
+  if (options.operator) {
+    invariant('drainAndRetireUnused' in options.pool && typeof options.pool.drainAndRetireUnused === 'function', 'OPERATOR_CONFIG', 'Operator management requires an explicit pool retirement adapter.');
+    const pool = new OperatorPoolService({ store: options.store, pool: options.pool as Pick<WarmPoolController, 'drainAndRetireUnused' | 'tick'>, journal: options.operator.journal, template: options.operator.template, release: options.release });
+    operator = createOperatorHandler({ auth: options.operator.auth, pool, checkpoints: createOperatorCheckpointHandler({ auth: options.operator.auth, store: options.store, files: options.files, signal: lifetime.signal }), ...(options.operator.assignments === undefined ? {} : { assignments: options.operator.assignments }) });
+  }
   const { store, files } = options;
   const active = (lease: Lease): void => {
     lifetime.signal.throwIfAborted(); store.assertWorkerBinding(lease);
@@ -155,6 +165,7 @@ export function createControlBootstrap(options: ControlBootstrapOptions, atteste
   const server = createControlService({ identity: options.identity, certificatePath: options.certificatePath, dstackEndpoint: options.dstackEndpoint, verifyBackup,
     ...(bootstrapReceipt === undefined ? {} : { bootstrapReceipt }),
     inference: options.inference, market: options.market, packages: packages.handler, checkpoints: transfer.handler,
+    ...(operator === undefined ? {} : { operator }),
     ...(options.requestTimeoutMs === undefined ? {} : { requestTimeoutMs: options.requestTimeoutMs }),
     api: { store, auth: options.auth, content: options.content, locks,
       deploy: async (tenantId, bundle) => {

@@ -236,3 +236,41 @@ test('lost external acknowledgment becomes unknown and cannot blindly retry', t 
 });
 
 import { DatabaseSync } from 'node:sqlite';
+
+test('thread request identity survives restart and terminal deletion, with exact tenant and deployment checks', t => {
+  const f = fixture(t);
+  const first = f.store.createThread('tenant-a', f.scope.deploymentId, 'create-unknown');
+  f.reopen();
+  assert.equal(f.store.findThreadRequest('tenant-a', 'create-unknown')?.threadId, first.threadId);
+  assert.equal(f.store.createThread('tenant-a', first.deploymentId, 'create-unknown').threadId, first.threadId);
+  assert.equal(f.store.findThreadRequest('tenant-b', 'create-unknown'), undefined);
+  assert.throws(() => f.store.createThread('tenant-a', 'wrong-deployment', 'create-unknown'), { code: 'IDEMPOTENCY_CONFLICT' });
+  assert.throws(() => f.store.createThread('tenant-b', first.deploymentId, 'create-unknown'), { code: 'NOT_FOUND' });
+  f.store.beginDeletion(first); f.store.completeDeletion(first); f.reopen();
+  assert.equal(f.store.createThread('tenant-a', first.deploymentId, 'create-unknown').status, 'deleted');
+  assert.equal(f.store.findThreadRequest('tenant-a', 'create-unknown')?.threadId, first.threadId);
+});
+
+test('approved assignment binding is immutable, durable and admitted only before the first lease or message', t => {
+  const f = fixture(t);
+  const approval = { ...version, tenantId: 'tenant-a', assignmentId: 'market-a', approvalId: 'approval-a', approvalDigest: `sha256:${'d'.repeat(64)}`, expiresAt: 2000 };
+  const bind = () => f.store.bindApprovedAssignment(f.scope, f.scope.deploymentId, approval);
+  const first = bind(); f.reopen(); assert.deepEqual(bind(), first);
+  assert.equal(f.store.assignmentFor(f.scope), 'market-a');
+  assert.throws(() => f.store.bindApprovedAssignment(f.scope, f.scope.deploymentId, { ...approval, approvalDigest: version.packageDigest }), { code: 'ASSIGNMENT_CONFLICT' });
+  assert.throws(() => f.store.bindApprovedAssignment(f.scope, 'different-deployment', approval), { code: 'MARKET_POLICY' });
+  assert.throws(() => f.store.bindApprovedAssignment(f.scope, f.scope.deploymentId, { ...approval, tenantId: 'foreign' }), { code: 'MARKET_POLICY' });
+  assert.throws(() => f.store.bindApprovedAssignment(f.scope, f.scope.deploymentId, { ...approval, imageDigest: version.packageDigest }), { code: 'MARKET_POLICY' });
+  const other = f.store.createThread('tenant-a', f.scope.deploymentId);
+  assert.throws(() => f.store.bindApprovedAssignment(other, other.deploymentId, approval), { code: 'ASSIGNMENT_CONFLICT' });
+  assert.throws(() => f.store.bindApprovedAssignment(other, other.deploymentId, { ...approval, assignmentId: 'market-b' }), { code: 'ASSIGNMENT_CONFLICT' });
+  f.store.acceptMessage(other, 'accepted', version.packageDigest, 'blob');
+  assert.throws(() => f.store.bindApprovedAssignment(other, other.deploymentId, { ...approval, assignmentId: 'market-b', approvalId: 'approval-b' }), { code: 'ASSIGNMENT_TOO_LATE' });
+  assert.equal(f.store.assignmentFor(other), undefined);
+  const leased = f.store.createThread('tenant-a', f.scope.deploymentId); f.worker(); f.store.allocate(leased);
+  assert.throws(() => f.store.bindApprovedAssignment(leased, leased.deploymentId, { ...approval, assignmentId: 'market-c', approvalId: 'approval-c' }), { code: 'ASSIGNMENT_TOO_LATE' });
+  f.store.beginDeletion(f.scope); assert.throws(bind, { code: 'THREAD_DELETED' });
+  assert.deepEqual(f.store.assignmentBinding(f.scope), first); // Read-only reconciliation survives the tombstone.
+  const fresh = f.store.createThread('tenant-a', f.scope.deploymentId); f.advance(1000);
+  assert.throws(() => f.store.bindApprovedAssignment(fresh, fresh.deploymentId, { ...approval, assignmentId: 'market-d', approvalId: 'approval-d' }), { code: 'MARKET_POLICY' });
+});

@@ -24,6 +24,7 @@ export interface ControlConfiguration {
   certificatePath: string;
   privateKeyPath: string;
   tenantCredentialsPath: string;
+  operatorTokenPath?: string;
   dstackEndpoint: string;
   paths: { state: string; authority: string; packages: string; content: string; checkpoints: string; transferStaging: string; gateway: string; provisionJournal: string; bootstrapJournal: string };
   releasePath: string;
@@ -49,7 +50,7 @@ export function canonicalPath(value: unknown): string {
 }
 const contains = (root: string, value: string): boolean => value === root || value.startsWith(root + sep);
 export function validateControlConfiguration(raw: unknown, configPath: string): ControlConfiguration {
-  fields(raw, ['version', 'port', 'certificatePath', 'privateKeyPath', 'tenantCredentialsPath', 'dstackEndpoint', 'paths', 'releasePath', 'readiness', 'phala', 'bootstrap', 'pool', 'backup', 'inference', 'market', 'limits', 'schedulerIntervalMs', 'idleTimeoutMs', 'requestTimeoutMs', 'shutdownTimeoutMs']);
+  fields(raw, ['version', 'port', 'certificatePath', 'privateKeyPath', 'tenantCredentialsPath', 'dstackEndpoint', 'paths', 'releasePath', 'readiness', 'phala', 'bootstrap', 'pool', 'backup', 'inference', 'market', 'limits', 'schedulerIntervalMs', 'idleTimeoutMs', 'requestTimeoutMs', 'shutdownTimeoutMs'], ['operatorTokenPath']);
   invariant(raw.version === 1, 'CONTROL_CONFIG', 'Unsupported control configuration version.');
   fields(raw.paths, ['state', 'authority', 'packages', 'content', 'checkpoints', 'transferStaging', 'gateway', 'provisionJournal', 'bootstrapJournal']);
   fields(raw.readiness, ['verifierOrigin', 'caPath', 'evidenceTimeoutMs', 'healthTimeoutMs', 'readyLifetimeMs']);
@@ -68,7 +69,7 @@ export function validateControlConfiguration(raw: unknown, configPath: string): 
   const config = structuredClone(raw) as unknown as ControlConfiguration;
   const roots = [...Object.values(config.paths), ...(config.backup.kind === 's3' ? [] : [config.backup.root])].map(canonicalPath);
   invariant(roots.every((value, index) => roots.slice(index + 1).every(other => !contains(value, other) && !contains(other, value))), 'CONTROL_PATH', 'State, packages, checkpoints, journals and backup require separate roots.');
-  const protectedPaths = [configPath, config.certificatePath, config.privateKeyPath, config.tenantCredentialsPath, config.releasePath, config.readiness.caPath, config.phala.apiKeyPath, config.phala.templatePath, config.bootstrap.templatePath, config.inference.apiKeyPath, config.inference.policyPath, config.market.tokenPath, config.market.policyPath, config.backup.binary, ...(config.backup.kind === 's3' ? [config.backup.credentialsPath] : [])].map(canonicalPath);
+  const protectedPaths = [configPath, config.certificatePath, config.privateKeyPath, config.tenantCredentialsPath, config.releasePath, config.readiness.caPath, config.phala.apiKeyPath, config.phala.templatePath, config.bootstrap.templatePath, config.inference.apiKeyPath, config.inference.policyPath, config.market.tokenPath, config.market.policyPath, config.backup.binary, ...(config.operatorTokenPath === undefined ? [] : [config.operatorTokenPath]), ...(config.backup.kind === 's3' ? [config.backup.credentialsPath] : [])].map(canonicalPath);
   invariant(protectedPaths.every(value => roots.every(root => !contains(root, value))), 'CONTROL_PATH', 'Credentials, configuration and executables cannot live in mutable data roots.');
   if (config.backup.kind === 's3') {
     // Constructor validation is pure; no SDK client, network or credentials lookup.

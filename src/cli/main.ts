@@ -12,7 +12,8 @@ const help = `tee-agents — confidential agent deployment and durable threads
 Usage:
   tee-agents inspect [source-directory]
   tee-agents deploy [source-directory]
-  tee-agents thread create <deployment-id>
+  tee-agents thread create <deployment-id> --request-id <id>
+  tee-agents thread lookup <request-id>
   tee-agents thread get|messages|artifacts|resume|suspend|delete <thread-id>
   tee-agents message <thread-id> --text-file <file> --request-id <id>
 
@@ -46,7 +47,11 @@ async function main(): Promise<void> {
   let method: VerifiedRequest['method']; let path: string; let body: unknown;
   const headers: Record<string, string> = { 'content-type': 'application/json' };
   if (command === 'deploy') { method = 'POST'; path = '/v1/deployments'; body = (await collectSource(subcommand ?? '.')).bundle; }
-  else if (command === 'thread' && subcommand === 'create') { method = 'POST'; path = '/v1/threads'; body = { deploymentId: identifier(target ?? '') }; }
+  else if (command === 'thread' && subcommand === 'create') {
+    invariant(parsed.values['request-id'], 'CLI_ARGUMENT', '--request-id is required for durable thread creation.');
+    method = 'POST'; path = '/v1/threads'; body = { deploymentId: identifier(target ?? '') }; headers['idempotency-key'] = identifier(parsed.values['request-id']);
+  }
+  else if (command === 'thread' && subcommand === 'lookup') { method = 'GET'; path = `/v1/thread-requests/${identifier(target ?? '')}`; }
   else if (command === 'thread' && ['get', 'messages', 'artifacts', 'resume', 'suspend', 'delete'].includes(subcommand ?? '')) {
     path = `/v1/threads/${identifier(target ?? '')}`;
     method = ['get', 'messages', 'artifacts'].includes(subcommand!) ? 'GET' : subcommand === 'delete' ? 'DELETE' : 'POST';

@@ -28,7 +28,7 @@ async function fixture(t: TestContext, maxContentBytes?: number) {
 
 test('API persists protected content before acknowledgment and keeps it out of metadata', async t => {
   const f = await fixture(t);
-  const created = await f.request('/v1/threads', 'POST', { deploymentId: f.deployment });
+  const created = await f.request('/v1/threads', 'POST', { deploymentId: f.deployment }, 'a', 'create-a');
   assert.equal(created.status, 201); const thread = await created.json() as { threadId: string };
   const phrase = `private-fixture-${randomBytes(12).toString('hex')}`;
   const result = await f.request(`/v1/threads/${thread.threadId}/messages`, 'POST', { text: phrase }, 'a', 'request-a');
@@ -138,7 +138,44 @@ test('API rejects missing authentication, caller-selected tenant and missing ret
   const f = await fixture(t);
   assert.equal((await fetch(f.endpoint + '/v1/threads')).status, 401);
   assert.equal((await f.request('/v1/threads', 'POST', { deploymentId: f.deployment, tenantId: 'tenant-b' })).status, 400);
+  assert.equal((await f.request('/v1/threads', 'POST', { deploymentId: f.deployment })).status, 400);
   const thread = f.store.createThread('tenant-a', f.deployment);
   assert.equal((await f.request(`/v1/threads/${thread.threadId}/messages`, 'POST', { text: 'hello' })).status, 400);
   assert.equal((await f.request(`/v1/threads/${thread.threadId}/messages`, 'POST', { text: 'hello', model: 'direct' }, 'a', 'request-a')).status, 400);
+});
+
+test('concurrent creates and exact lookup reconcile one durable tenant-owned thread without resurrection', async t => {
+  const f = await fixture(t);
+  const responses = await Promise.all(Array.from({ length: 8 }, () => f.request('/v1/threads', 'POST', { deploymentId: f.deployment }, 'a', 'lost-create')));
+  assert.ok(responses.every(response => response.status === 201));
+  const threads = await Promise.all(responses.map(response => response.json() as Promise<{ threadId: string }>));
+  assert.equal(new Set(threads.map(thread => thread.threadId)).size, 1);
+  const thread = threads[0]!;
+  const lookup = '/v1/thread-requests/lost-create';
+  assert.equal((await (await f.request(lookup)).json() as { threadId: string }).threadId, thread.threadId);
+  assert.equal((await f.request(lookup, 'GET', undefined, 'b')).status, 404);
+  assert.equal((await f.request('/v1/thread-requests/unknown')).status, 404);
+  assert.equal((await f.request(lookup + '?tenantId=tenant-a')).status, 400);
+  assert.equal((await f.request('/v1/threads', 'POST', { deploymentId: 'other' }, 'a', 'lost-create')).status, 409);
+  await f.request(`/v1/threads/${thread.threadId}`, 'DELETE');
+  const replay = await f.request('/v1/threads', 'POST', { deploymentId: f.deployment }, 'a', 'lost-create');
+  const terminal = await replay.json() as { threadId: string; status: string };
+  assert.equal(terminal.threadId, thread.threadId); assert.equal(terminal.status, 'deleting');
+});
+
+test('exact message request lookup recovers the original ID without replaying or disclosing prompt storage', async t => {
+  const f = await fixture(t), scope = f.store.createThread('tenant-a', f.deployment);
+  const posted = await f.request(`/v1/threads/${scope.threadId}/messages`, 'POST', { text: 'private-input' }, 'a', 'unknown-submit');
+  const first = await posted.json() as { messageId: string };
+  const route = `/v1/threads/${scope.threadId}/message-requests/unknown-submit`;
+  const found = await (await f.request(route)).json() as Record<string, unknown>;
+  assert.deepEqual(Object.keys(found).sort(), ['createdAt', 'id', 'status']); assert.equal(found.id, first.messageId); assert.equal(found.status, 'accepted');
+  assert.equal((await f.request(route, 'GET', undefined, 'b')).status, 404);
+  assert.equal((await f.request(route + '?digest=anything')).status, 400);
+  assert.equal((await f.request(`/v1/threads/${scope.threadId}/message-requests/missing`)).status, 404);
+  f.store.registerReadyWorker({ workerId: 'message-worker', endpoint: 'http://127.0.0.1:1234', evidenceRef: 'local-fixture', validUntil: Date.now() + 60_000, mode: 'local' });
+  f.store.nextMessage(f.store.allocate(scope));
+  assert.equal((await (await f.request(route)).json() as { status: string }).status, 'inflight');
+  assert.equal(f.store.messages(scope).length, 1);
+  f.store.beginDeletion(scope); assert.equal((await f.request(route)).status, 410);
 });

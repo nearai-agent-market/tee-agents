@@ -21,6 +21,12 @@ export interface MessageRecord { id: string; contentRef: string; status: string;
 export interface MessageHistoryRecord { id: string; status: string; createdAt: number; outputRef?: string }
 export interface MessagePage { messages: MessageHistoryRecord[]; nextCursor?: string }
 export interface WorkerEnrollmentRecord { lease: Lease; checkpoint?: CheckpointRef }
+export interface AssignmentBinding extends ThreadScope {
+  deploymentId: string; assignmentId: string; approvalId: string; approvalDigest: string; boundAt: number;
+}
+export interface ApprovedAssignment extends RuntimeVersion {
+  tenantId: string; assignmentId: string; approvalId: string; approvalDigest: string; expiresAt: number;
+}
 export interface StoreOptions { path: string; authorityDirectory: string; mode: 'local' | 'phala'; maxWorkers?: number; clock?: Clock }
 
 const schema = `
@@ -30,6 +36,7 @@ CREATE TABLE IF NOT EXISTS workers(id TEXT PRIMARY KEY,mode TEXT NOT NULL,status
 CREATE INDEX IF NOT EXISTS worker_ready ON workers(status,spent,mode,ready_until);
 CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY,tenant TEXT NOT NULL,deployment TEXT NOT NULL REFERENCES deployments(id),status TEXT NOT NULL,generation INTEGER NOT NULL DEFAULT 0,worker TEXT REFERENCES workers(id),checkpoint TEXT,last_activity INTEGER NOT NULL,active_operations INTEGER NOT NULL DEFAULT 0,needs_checkpoint INTEGER NOT NULL DEFAULT 0) STRICT;
 CREATE INDEX IF NOT EXISTS thread_tenant ON threads(tenant,id);
+CREATE TABLE IF NOT EXISTS thread_requests(tenant TEXT NOT NULL,request_key TEXT NOT NULL,deployment TEXT NOT NULL REFERENCES deployments(id),thread TEXT NOT NULL UNIQUE REFERENCES threads(id),PRIMARY KEY(tenant,request_key)) STRICT;
 CREATE TABLE IF NOT EXISTS leases(thread TEXT PRIMARY KEY REFERENCES threads(id),tenant TEXT NOT NULL,worker TEXT NOT NULL UNIQUE REFERENCES workers(id),generation INTEGER NOT NULL,epoch TEXT NOT NULL,expires INTEGER NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS worker_bindings(worker TEXT PRIMARY KEY REFERENCES workers(id),tenant TEXT NOT NULL,thread TEXT NOT NULL REFERENCES threads(id),generation INTEGER NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS worker_enrollments(worker TEXT PRIMARY KEY REFERENCES workers(id),lease TEXT NOT NULL,checkpoint TEXT) STRICT;
@@ -44,6 +51,7 @@ CREATE TABLE IF NOT EXISTS backup_receipts(id TEXT PRIMARY KEY,tenant TEXT NOT N
 CREATE TABLE IF NOT EXISTS checkpoints(id TEXT PRIMARY KEY,tenant TEXT NOT NULL,thread TEXT NOT NULL REFERENCES threads(id),worker TEXT NOT NULL,generation INTEGER NOT NULL,epoch TEXT NOT NULL,digest TEXT NOT NULL,bytes INTEGER NOT NULL,created INTEGER NOT NULL,interrupted INTEGER NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS capabilities(hash TEXT PRIMARY KEY,tenant TEXT NOT NULL,thread TEXT NOT NULL,worker TEXT NOT NULL,generation INTEGER NOT NULL,epoch TEXT NOT NULL,expires INTEGER NOT NULL,purpose TEXT NOT NULL,assignment TEXT) STRICT;
 CREATE TABLE IF NOT EXISTS assignments(id TEXT PRIMARY KEY,tenant TEXT NOT NULL,thread TEXT NOT NULL UNIQUE REFERENCES threads(id)) STRICT;
+CREATE TABLE IF NOT EXISTS assignment_bindings(thread TEXT PRIMARY KEY REFERENCES threads(id),tenant TEXT NOT NULL,deployment TEXT NOT NULL REFERENCES deployments(id),assignment TEXT NOT NULL UNIQUE REFERENCES assignments(id),approval_id TEXT NOT NULL,approval_digest TEXT NOT NULL,created INTEGER NOT NULL,UNIQUE(tenant,approval_id)) STRICT;
 CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY,tenant TEXT NOT NULL,thread TEXT NOT NULL,assignment TEXT NOT NULL,kind TEXT NOT NULL,request_key TEXT NOT NULL,payload_ref TEXT NOT NULL,status TEXT NOT NULL,UNIQUE(tenant,thread,kind,request_key)) STRICT;
 CREATE TABLE IF NOT EXISTS outbox_reconciliations(id TEXT PRIMARY KEY REFERENCES outbox(id),proof_ref TEXT NOT NULL,outcome TEXT NOT NULL,created INTEGER NOT NULL) STRICT;
 `;
@@ -93,12 +101,28 @@ export class ControlStore {
     this.db.prepare('INSERT INTO deployments(id,tenant,package_digest,runtime_version,image_digest,manifest_ref) VALUES (?,?,?,?,?,?)').run(id, tenantId, version.packageDigest, version.runtimeVersion, version.imageDigest, manifestRef);
     return id;
   }
-  createThread(tenantId: string, deploymentId: string): ThreadRecord {
+  createThread(tenantId: string, deploymentId: string, requestKey?: string): ThreadRecord {
     identifier(tenantId); identifier(deploymentId);
-    invariant(this.one('SELECT id FROM deployments WHERE id=? AND tenant=? AND status=?', deploymentId, tenantId, 'active'), 'NOT_FOUND', 'Deployment not found.', 404);
-    const threadId = randomUUID();
-    this.db.prepare('INSERT INTO threads(id,tenant,deployment,status,last_activity) VALUES (?,?,?,?,?)').run(threadId, tenantId, deploymentId, 'suspended', this.clock.now());
-    return this.getThread({ tenantId, threadId });
+    if (requestKey !== undefined) identifier(requestKey);
+    return this.tx(() => {
+      if (requestKey !== undefined) {
+        const prior = this.findThreadRequest(tenantId, requestKey);
+        if (prior) {
+          invariant(prior.deploymentId === deploymentId, 'IDEMPOTENCY_CONFLICT', 'Thread request key was used with another deployment.');
+          return prior; // Terminal identities remain terminal; a retry never resurrects a thread.
+        }
+      }
+      invariant(this.one('SELECT id FROM deployments WHERE id=? AND tenant=? AND status=?', deploymentId, tenantId, 'active'), 'NOT_FOUND', 'Deployment not found.', 404);
+      const threadId = randomUUID();
+      this.db.prepare('INSERT INTO threads(id,tenant,deployment,status,last_activity) VALUES (?,?,?,?,?)').run(threadId, tenantId, deploymentId, 'suspended', this.clock.now());
+      if (requestKey !== undefined) this.db.prepare('INSERT INTO thread_requests VALUES (?,?,?,?)').run(tenantId, requestKey, deploymentId, threadId);
+      return this.getThread({ tenantId, threadId });
+    });
+  }
+  findThreadRequest(tenantId: string, requestKey: string): ThreadRecord | undefined {
+    identifier(tenantId); identifier(requestKey);
+    const row = this.one('SELECT thread FROM thread_requests WHERE tenant=? AND request_key=?', tenantId, requestKey);
+    return row ? this.getThread({ tenantId, threadId: String(row.thread) }) : undefined;
   }
   getThread(scope: ThreadScope): ThreadRecord {
     this.scope(scope);
@@ -312,6 +336,12 @@ export class ControlStore {
     return { messages, ...(rows.length > limit ? { nextCursor: messages.at(-1)!.id } : {}) };
   }
   messages(scope: ThreadScope): MessageHistoryRecord[] { return this.messagePage(scope, { limit: 1000 }).messages; }
+  /** Exact read-only reconciliation of a lost message acknowledgment; no prompt or blob reference is exposed. */
+  messageRequest(scope: ThreadScope, requestKey: string): Omit<MessageHistoryRecord, 'outputRef'> | undefined {
+    identifier(requestKey); this.mutable(scope);
+    const row = this.one('SELECT id,status,created FROM messages WHERE tenant=? AND thread=? AND request_key=?', scope.tenantId, scope.threadId, requestKey);
+    return row ? { id: String(row.id), status: String(row.status), createdAt: Number(row.created) } : undefined;
+  }
   finishTurn(lease: Lease, messageId: string, outcome: 'completed' | 'interrupted'): void {
     this.tx(() => {
       const thread = this.assertLease(lease);
@@ -433,6 +463,37 @@ export class ControlStore {
     invariant(!prior || prior === assignmentId, 'ASSIGNMENT_CONFLICT', 'Thread is already bound to another assignment.');
     this.db.prepare('INSERT OR IGNORE INTO assignments(id,tenant,thread) VALUES (?,?,?)').run(assignmentId, scope.tenantId, scope.threadId);
     invariant(this.assignmentFor(scope) === assignmentId, 'ASSIGNMENT_CONFLICT', 'Assignment is already bound to another thread.');
+  }
+  /** Trusted operator only. The first grant must precede every worker lease and message. */
+  bindApprovedAssignment(scope: ThreadScope, deploymentId: string, approval: ApprovedAssignment): AssignmentBinding {
+    identifier(deploymentId); identifier(approval.tenantId); identifier(approval.assignmentId); identifier(approval.approvalId);
+    digest(approval.approvalDigest); digest(approval.packageDigest); digest(approval.imageDigest);
+    return this.tx(() => {
+      const thread = this.mutable(scope);
+      invariant(approval.tenantId === scope.tenantId && thread.deploymentId === deploymentId &&
+        (['packageDigest', 'imageDigest', 'runtimeVersion', 'stateFormat'] as const).every(key => thread[key] === approval[key]), 'MARKET_POLICY', 'Assignment approval differs from the exact thread deployment.');
+      invariant(Number.isSafeInteger(approval.expiresAt) && approval.expiresAt > this.clock.now(), 'MARKET_POLICY', 'Assignment authorization has expired.');
+      const prior = this.assignmentBinding(scope);
+      if (prior) {
+        invariant(prior.approvalId === approval.approvalId && prior.approvalDigest === approval.approvalDigest && prior.assignmentId === approval.assignmentId && prior.deploymentId === deploymentId,
+          'ASSIGNMENT_CONFLICT', 'Thread is already bound to another approval.');
+        return prior; // Reconcile an acknowledged or unknown local binding, never modify an existing grant.
+      }
+      invariant(thread.status === 'suspended' && thread.generation === 0 && thread.workerId === null && thread.checkpointId === null && thread.activeOperations === 0 && !thread.needsCheckpoint &&
+        !this.one('SELECT thread FROM leases WHERE thread=?', scope.threadId) && !this.one('SELECT id FROM messages WHERE thread=? LIMIT 1', scope.threadId),
+        'ASSIGNMENT_TOO_LATE', 'Bind an assignment before the first lease or accepted message.');
+      invariant(!this.one('SELECT thread FROM assignments WHERE id=? OR thread=?', approval.assignmentId, scope.threadId) &&
+        !this.one('SELECT thread FROM assignment_bindings WHERE tenant=? AND approval_id=?', scope.tenantId, approval.approvalId),
+        'ASSIGNMENT_CONFLICT', 'Assignment or approval is already bound.');
+      this.db.prepare('INSERT INTO assignments VALUES (?,?,?)').run(approval.assignmentId, scope.tenantId, scope.threadId);
+      this.db.prepare('INSERT INTO assignment_bindings VALUES (?,?,?,?,?,?,?)').run(scope.threadId, scope.tenantId, deploymentId, approval.assignmentId, approval.approvalId, approval.approvalDigest, this.clock.now());
+      return this.assignmentBinding(scope)!;
+    });
+  }
+  assignmentBinding(scope: ThreadScope): AssignmentBinding | undefined {
+    this.getThread(scope);
+    const row = this.one('SELECT * FROM assignment_bindings WHERE tenant=? AND thread=?', scope.tenantId, scope.threadId);
+    return row ? { tenantId: scope.tenantId, threadId: scope.threadId, deploymentId: String(row.deployment), assignmentId: String(row.assignment), approvalId: String(row.approval_id), approvalDigest: String(row.approval_digest), boundAt: Number(row.created) } : undefined;
   }
   assignmentFor(scope: ThreadScope): string | undefined {
     this.getThread(scope);

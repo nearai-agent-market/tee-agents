@@ -20,6 +20,8 @@ import { ReadinessProof } from '../../src/pool/readiness.ts';
 import { channelReportData } from '../../src/providers/attestation.ts';
 import { connectVerifiedDestination } from '../../src/providers/channel.ts';
 import { assertControlBootstrapHealth, type ControlBootstrapReceipt } from '../../src/services/control-health.ts';
+import { OperatorAuthenticator } from '../../src/control/operator.ts';
+import { FileProvisionJournal, type PhalaTemplate } from '../../src/providers/phala.ts';
 import type { CheckpointRef } from '../../src/core/contracts.ts';
 import { release, verdict } from '../pool/fixtures.ts';
 
@@ -27,6 +29,7 @@ import { release, verdict } from '../pool/fixtures.ts';
 // The verifier verdict, CVM provider and restic process are synthetic fixtures; no live readiness claim.
 const tenantToken = 'synthetic-tenant-authentication-token';
 const foreignToken = 'synthetic-other-tenant-authentication-token';
+const operatorToken = 'synthetic-control-operator-' + 'o'.repeat(43);
 let certificateDirectory: string, cert: Buffer, key: Buffer, workerCert: Buffer, workerKey: Buffer;
 before(async () => {
   certificateDirectory = await mkdtemp(join(tmpdir(), 'tee-control-bootstrap-certs-'));
@@ -44,7 +47,7 @@ function bundle(profile = 'confidential') {
     { path: 'AGENT.md', content: Buffer.from('Synthetic bootstrap agent instructions.').toString('base64'), executable: false },
   ] };
 }
-async function fixture(t: TestContext, options: { beforeInventory?: () => Promise<void>; failBackup?: boolean; bootstrapReceipt?: ControlBootstrapReceipt } = {}) {
+async function fixture(t: TestContext, options: { beforeInventory?: () => Promise<void>; failBackup?: boolean; bootstrapReceipt?: ControlBootstrapReceipt; operator?: boolean } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'tee-control-bootstrap-'));
   const store = new ControlStore({ path: join(directory, 'control.db'), authorityDirectory: join(directory, 'authority'), mode: 'phala' });
   const content = new ThreadContentStore(join(directory, 'content')), registry = new PackageRegistry(join(directory, 'packages'), release.imageDigest), files = new FileCheckpointStore(join(directory, 'snapshots'));
@@ -75,11 +78,13 @@ async function fixture(t: TestContext, options: { beforeInventory?: () => Promis
   const proof = await ReadinessProof.verify({ workerId: 'cvm-test', status: 'running', appId: 'aa'.repeat(20), instanceId: 'ee'.repeat(20), origin: workerOrigin }, release, { verifierOrigin, ca: workerCert }, AbortSignal.timeout(10_000));
   assert(await store.pool.markReady(booting.id, booting.revision, proof));
   const lease = store.allocate(scope);
+  const template: PhalaTemplate = { namePrefix: 'bootstrap-test', dockerCompose: 'services:\n  supervisor:\n    image: synthetic@sha256:' + '11'.repeat(32), instanceType: 'tdx.medium', osImage: 'dstack-0.6.7', approvedOsImageHash: release.osImageHash, approvedComposeHash: release.composeHash, diskSizeGb: 20, kms: 'phala' };
   const control = createControlBootstrap({ store, content, registry, files, backups, stagingDirectory: join(directory, 'staging'),
+    ...(options.operator ? { operator: { auth: new OperatorAuthenticator(operatorToken, [tenantToken, foreignToken]), journal: new FileProvisionJournal(join(directory, 'provision')), template } } : {}),
     ...(options.bootstrapReceipt === undefined ? {} : { bootstrapReceipt: options.bootstrapReceipt }),
     auth: new TenantAuthenticator([{ tenantId: 'tenant', token: tenantToken }, { tenantId: 'foreign', token: foreignToken }]),
     provider: { mode: 'phala', provision: async () => { throw new Error('No synthetic provisioning expected'); }, destroy: async workerId => { events.push('destroy'); destroyed.push(workerId); } },
-    pool: { tick: async () => { events.push('pool'); return { mode: 'active', live: 1, ready: 0, pending: 0, quarantined: 0, capacity: 'available', events: [] }; }, close: async () => { events.push('pool-close'); } },
+    pool: { tick: async () => { events.push('pool'); return { mode: 'active', live: 1, ready: 0, pending: 0, quarantined: 0, capacity: 'available', events: [] }; }, close: async () => { events.push('pool-close'); }, ...{ drainAndRetireUnused: async () => { events.push('operator-drain'); await store.pool.setMode('draining'); return { queued: [], unresolved: [] }; } } },
     refreshInventory: async () => { events.push('inventory'); await options.beforeInventory?.(); }, release, readiness: { verifierOrigin, ca: workerCert },
     identity: { cert, key }, certificatePath: join(certificateDirectory, 'control.pem'), dstackEndpoint: '/synthetic-dstack.sock', modelProfiles: new Set(['confidential']),
     inference: (_request, response) => { events.push('inference-route'); response.writeHead(200, { 'content-type': 'application/json' }).end('{"fixture":"inference"}'); },
@@ -120,6 +125,22 @@ test('assembled control routes API, scoped gateways and worker source while pres
   f.store.beginDeletion(f.scope);
   await assert.rejects(client.assertLease(f.lease), { code: 'THREAD_DELETED' });
   assert.equal((await f.request('/v1/worker-package', { worker: true, body: source })).body.error.code, 'THREAD_DELETED');
+});
+
+test('operator routes are optional and require their distinct credential on the assembled TLS service', async t => {
+  const disabled = await fixture(t);
+  assert.equal((await disabled.request('/v1/operator/pool', { method: 'GET', token: operatorToken })).body.error.code, 'OPERATOR_UNAVAILABLE');
+  const f = await fixture(t, { operator: true });
+  for (const token of [undefined, tenantToken, foreignToken]) {
+    assert.equal((await f.request('/v1/operator/pool/drain', { ...(token ? { token } : {}), worker: true })).status, 401);
+    assert.equal((await f.request('/v1/operator/checkpoints/observe', { ...(token ? { token } : {}), worker: true, body: {} })).status, 401);
+  }
+  assert.equal(f.events.includes('operator-drain'), false);
+  assert.equal((await f.request('/v1/operator/checkpoints/observe', { token: operatorToken, body: {} })).body.error.code, 'INVALID_REQUEST');
+  const drained = await f.request('/v1/operator/pool/drain', { token: operatorToken });
+  assert.equal(drained.status, 202); assert.equal(drained.body.operationSettled, true);
+  assert.equal(f.events.filter(value => value === 'operator-drain').length, 1); assert.equal((await f.store.pool.snapshot()).mode, 'draining');
+  assert.equal(f.store.getThread(f.scope).workerId, f.lease.workerId); assert.equal(f.destroyed.length, 0);
 });
 
 test('verified control health publishes only the immutable sealed receipt over the attested TLS channel', async t => {

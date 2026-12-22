@@ -2,7 +2,7 @@
 
 OpenCode agent hosting with durable threads, disposable workers, and adapters for Phala confidential VMs and NEAR AI confidential inference.
 
-**Status: preproduction implementation.** Local execution and failure handling are tested. Production service composition and a real 50-session Phala acceptance run are still required. This repository does not yet provide a deployed confidential hosting service.
+**Status: preproduction implementation.** Local execution and failure handling are tested. Separate live worker/control startup, public confidential inference and cloud backup checks have passed; end-to-end agent execution and 50-session acceptance remain required. This repository does not yet provide a deployed confidential hosting service. See the [live check results](docs/operations/live-service-preflight-2026-12-22.md).
 
 A thread keeps its conversation and files after its worker stops. While active, it owns one worker exclusively. Follow-up turns reuse that worker; suspension saves a consistent checkpoint and destroys it. Resumption creates a fresh worker from the saved checkpoint. Used workers never return to the warm pool.
 
@@ -64,7 +64,7 @@ Inspect the exact source transfer without sending it anywhere:
 npm run cli -- inspect ./agents/red-timmy
 ```
 
-The CLI also implements `deploy`, `thread create|get|messages|artifacts|resume|suspend|delete`, and `message`. Production transfers require a reviewed Phala policy and verified destination before credentials or source are sent. Tenant credentials come from `TEE_AGENTS_TOKEN`, never command arguments or `agent.yaml`. `--local` explicitly enables loopback development without attestation.
+The CLI also implements `deploy`, `thread create|lookup|get|messages|artifacts|resume|suspend|delete`, and `message`. Thread creation requires `--request-id` for durable idempotency; `thread lookup <request-id>` reconciles a lost response. Production transfers require a reviewed Phala policy and verified destination before credentials or source are sent. Tenant credentials come from `TEE_AGENTS_TOKEN`, never command arguments or `agent.yaml`. `--local` explicitly enables loopback development without attestation.
 
 Source-only packages are supported. Packages requiring dependency installation return `BUILD_EXECUTOR_REQUIRED` until the isolated build executor is connected. Mutable package versions, symlinks, undeclared files and common credential-bearing files are rejected. Source scanning is defense in depth; builders must still exclude their secrets.
 

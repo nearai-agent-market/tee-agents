@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { invariant } from '../core/errors.ts';
 import { identifier, positiveInteger } from '../core/validate.ts';
 import { TenantAuthenticator } from '../control/auth.ts';
+import { OperatorAuthenticator } from '../control/operator.ts';
 import { validatePolicy as validateInferencePolicy } from '../inference/policy.ts';
 import type { InferencePolicy } from '../inference/types.ts';
 import { createAuthorizedFileTransport } from '../market/files.ts';
@@ -14,7 +15,7 @@ import { createPhalaWorkerDiscovery, PhalaAccountInventory, type PhalaDiscoveryA
 import { FileCheckpointStore } from '../storage/checkpoints.ts';
 import { validateControlConfiguration, type ControlConfiguration, type ControlS3Location } from './control-config.ts';
 import { S3BackupRepository, type S3BackupEnvironment } from '../backup/s3.ts';
-import { AssignmentPolicy, type AssignmentApproval } from './gateway-policy.ts';
+import { AssignmentPolicy, type AssignmentAuthorization } from './gateway-policy.ts';
 import { validateWorkerTemplate, type WorkerTemplate } from './worker-config.ts';
 
 export const CONTROL_STATE_PATH = '/dstack/persistent/tee-agents-control';
@@ -47,9 +48,9 @@ export interface SealedControlConfiguration {
     phalaTemplate: PhalaTemplate;
     workerTemplate: WorkerTemplate;
     inferencePolicy: InferencePolicy;
-    marketPolicy: { assignments: AssignmentApproval[] };
+    marketPolicy: { assignments: AssignmentAuthorization[] };
   };
-  credentials: { phalaApiKey: string; nearApiKey: string; marketToken: string; backupS3?: S3BackupEnvironment };
+  credentials: { phalaApiKey: string; nearApiKey: string; marketToken: string; operatorToken?: string; backupS3?: S3BackupEnvironment };
 }
 function fields(raw: unknown, names: readonly string[]): asserts raw is Record<string, unknown> {
   invariant(raw && typeof raw === 'object' && !Array.isArray(raw) && names.every(key => Object.hasOwn(raw, key)) && Object.keys(raw).every(key => names.includes(key)), 'CONTROL_BOOTSTRAP', 'Sealed control configuration has missing or unknown fields.');
@@ -60,6 +61,7 @@ export function controlConfiguration(value: SealedControlConfiguration, privateD
   return validateControlConfiguration({
     version: 1, port: CONTROL_PUBLIC_PORT, dstackEndpoint: '/var/run/dstack.sock', certificatePath: identity.certificatePath, privateKeyPath: identity.keyPath,
     tenantCredentialsPath: file('tenants.json'), releasePath: file('release.json'),
+    ...(value.credentials.operatorToken === undefined ? {} : { operatorTokenPath: file('operator-token') }),
     paths: Object.fromEntries(['state', 'authority', 'packages', 'content', 'checkpoints', 'transferStaging', 'gateway', 'provisionJournal', 'bootstrapJournal'].map(name => [name, join(root, name)])),
     ...value.settings,
     readiness: { ...value.settings.readiness, caPath: file('root-ca.pem') },
@@ -82,7 +84,8 @@ export function validateSealedControlConfiguration(raw: unknown): SealedControlC
   const backup = raw.settings.backup;
   invariant(backup && typeof backup === 'object' && !Array.isArray(backup), 'CONTROL_BOOTSTRAP', 'Explicit backup configuration is required.');
   const s3 = 'kind' in backup && backup.kind === 's3';
-  fields(raw.credentials, ['phalaApiKey', 'nearApiKey', 'marketToken', ...(s3 ? ['backupS3'] : [])]);
+  invariant(raw.credentials && typeof raw.credentials === 'object' && !Array.isArray(raw.credentials), 'CONTROL_BOOTSTRAP', 'Explicit trusted credentials are required.');
+  fields(raw.credentials, ['phalaApiKey', 'nearApiKey', 'marketToken', ...(s3 ? ['backupS3'] : []), ...(Object.hasOwn(raw.credentials, 'operatorToken') ? ['operatorToken'] : [])]);
   for (const key of ['phalaApiKey', 'nearApiKey', 'marketToken']) { const secret = raw.credentials[key]; invariant(typeof secret === 'string' && secret.length >= 8 && Buffer.byteLength(secret) <= 64 * 1024 && secret.trim() === secret && !/[\x00-\x20\x7f]/.test(secret), 'CONTROL_SECRET', 'A bounded literal credential is required.'); }
   const value = structuredClone(raw) as unknown as SealedControlConfiguration;
   // Extra generated-path fields must not be hidden by materialization overrides.
@@ -105,6 +108,10 @@ export function validateSealedControlConfiguration(raw: unknown): SealedControlC
   invariant(Array.isArray(value.documents.tenants.tenants) && value.documents.tenants.tenants.length <= 1000, 'CONTROL_BOOTSTRAP', 'An explicit bounded tenant credential list is required.');
   for (const tenant of value.documents.tenants.tenants) fields(tenant, ['tenantId', 'token']);
   new TenantAuthenticator(value.documents.tenants.tenants);
+  if (Object.hasOwn(value.credentials, 'operatorToken')) new OperatorAuthenticator(value.credentials.operatorToken!, [
+    ...value.documents.tenants.tenants.map(tenant => tenant.token), value.credentials.phalaApiKey, value.credentials.nearApiKey, value.credentials.marketToken,
+    ...Object.values(value.credentials.backupS3 ?? {}),
+  ]);
   fields(value.documents.marketPolicy, ['assignments']);
   new AssignmentPolicy(value.documents.marketPolicy.assignments, () => { throw new Error('No thread lookup during validation.'); });
   invariant(Array.isArray(value.settings.market.uploadOrigins) && value.settings.market.uploadOrigins.length <= 32 && Array.isArray(value.settings.market.downloadOrigins) && value.settings.market.downloadOrigins.length <= 32, 'CONTROL_BOOTSTRAP', 'Market file origins must be bounded.');

@@ -143,7 +143,7 @@ try {
     { path: 'AGENT.md', content: Buffer.from('PINNED_AGENT_INSTRUCTION_123: deterministic synthetic inference fixture.').toString('base64'), executable: false },
   ] });
   for (let index = 0; index < 2; index++) {
-    const created = await request('/v1/threads', 'POST', { deploymentId: deployment.deploymentId });
+    const created = await request('/v1/threads', 'POST', { deploymentId: deployment.deploymentId }, `create-${index}`);
     const scope = { tenantId: 'fixture', threadId: created.threadId as string }; scopes.push(scope);
     await request(`/v1/threads/${scope.threadId}/resume`, 'POST');
     const worker = workers.get(store.getThread(scope).workerId!)!;

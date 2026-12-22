@@ -19,6 +19,7 @@ export interface ControlServiceOptions {
   market: RequestListener;
   packages: RequestListener;
   checkpoints: RequestListener;
+  operator?: RequestListener;
   requestTimeoutMs?: number;
 }
 
@@ -43,6 +44,10 @@ export function createControlService(options: ControlServiceOptions, attester?: 
         return;
       }
       if (request.url?.startsWith('/v1/worker-authority/')) return authority.handler(request, response);
+      if (request.url?.startsWith('/v1/operator/')) {
+        invariant(options.operator, 'OPERATOR_UNAVAILABLE', 'Operator management is unavailable.', 503);
+        return options.operator(request, response);
+      }
       if (request.url === '/v1/worker-package') return options.packages(request, response);
       if (request.url?.startsWith('/v1/checkpoints/')) return options.checkpoints(request, response);
       if (request.url === '/v1/chat/completions') return options.inference(request, response);

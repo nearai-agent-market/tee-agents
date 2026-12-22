@@ -6,8 +6,14 @@ A [one-worker live startup preflight](live-worker-preflight-2026-12-22.md) passe
 2026-12-22 with native TLS, full vendor attestation, exact sealed configuration,
 and measured runtime/browser/network startup gates. The empty worker was deleted.
 That result does not cover assigned agent work, inference, Market, recovery or
-50-session acceptance. Sealed control startup and explicit S3 backup wiring are
-implemented and locally tested; their live deployment remains separate.
+50-session acceptance. A separate empty control CVM subsequently passed native
+TLS, vendor attestation, exact sealed configuration and Market MCP discovery.
+
+Separate [service interoperability checks](live-service-preflight-2026-12-22.md)
+passed one public NEAR completion with its provider TEE receipt, control startup,
+an operational cloud S3 probe and authenticated Market worker-tool discovery. These checks do
+not establish an end-to-end session or approve the complete inference serving
+trust scope for private customer data.
 
 ## Implemented code and remaining composition
 

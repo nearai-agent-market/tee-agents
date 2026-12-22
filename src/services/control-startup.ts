@@ -5,6 +5,8 @@ import type { Lease, ThreadScope } from '../core/contracts.ts';
 import { invariant, publicError } from '../core/errors.ts';
 import { ControlStore } from '../control/store.ts';
 import { TenantAuthenticator } from '../control/auth.ts';
+import { OperatorAuthenticator } from '../control/operator.ts';
+import { createOperatorAssignmentHandler } from '../control/assignments.ts';
 import { ThreadContentStore } from '../control/content.ts';
 import { PackageRegistry } from '../build/registry.ts';
 import { FileCheckpointStore } from '../storage/checkpoints.ts';
@@ -52,8 +54,9 @@ export async function startControl(configPath: string, receipt?: ControlBootstra
     readPrivateJson(config.tenantCredentialsPath), readPrivateJson(config.releasePath), readPrivateJson(config.phala.templatePath), readPrivateJson(config.bootstrap.templatePath),
     readPrivateJson(config.inference.policyPath), readPrivateJson(config.market.policyPath), secret(config.phala.apiKeyPath), secret(config.inference.apiKeyPath), secret(config.market.tokenPath),
   ]);
+  const backupEnvironment = config.backup.kind === 's3' ? await readPrivateJson(config.backup.credentialsPath) as unknown as S3BackupEnvironment : undefined;
   const backupRepository = config.backup.kind === 's3'
-    ? new S3BackupRepository({ ...config.backup, environment: await readPrivateJson(config.backup.credentialsPath) as unknown as S3BackupEnvironment })
+    ? new S3BackupRepository({ ...config.backup, environment: backupEnvironment! })
     : new DirectoryBackupRepository(config.backup.root);
   const workerTemplate = validateWorkerTemplate(workerTemplateFile);
   const release = validatePoolRelease(releaseFile as unknown as PoolRelease);
@@ -61,6 +64,10 @@ export async function startControl(configPath: string, receipt?: ControlBootstra
   const inferencePolicy = validatePolicy(inferencePolicyFile);
   invariant(Array.isArray(tenantFile.tenants) && Object.keys(tenantFile).length === 1, 'AUTH_CONFIG_REQUIRED', 'Tenant file requires an explicit tenants list.');
   const auth = new TenantAuthenticator(tenantFile.tenants as { tenantId: string; token: string }[]);
+  const operatorAuth = config.operatorTokenPath === undefined ? undefined : new OperatorAuthenticator(await secret(config.operatorTokenPath), [
+    ...(tenantFile.tenants as { token: string }[]).map(entry => entry.token), phalaKey, nearKey, marketToken,
+    ...Object.values(backupEnvironment ?? {}).filter((value): value is string => typeof value === 'string'),
+  ]);
   invariant(Object.keys(assignmentFile).length === 1 && Array.isArray(assignmentFile.assignments), 'MARKET_POLICY', 'Assignment policy file requires an explicit assignments list.');
   invariant(workerTemplate.imageDigest === release.imageDigest && typeof workerTemplate.image === 'string' && workerTemplate.image.endsWith('@' + release.imageDigest) && workerTemplate.port === config.phala.routing.guestPort && config.phala.routing.kind === 'gateway-passthrough' && config.phala.routing.gatewayDomains.includes(String(workerTemplate.gatewayDomain)), 'BOOTSTRAP_CONFIG', 'Worker template must match the pinned release and exact routing policy.');
   const profiles = workerTemplate.modelProfiles;
@@ -87,7 +94,9 @@ export async function startControl(configPath: string, receipt?: ControlBootstra
       assertDeleted: scope => { invariant(store.authority.contains(scope) && store.getThread(scope).status === 'deleting' && store.workersForThread(scope).every(worker => store.workerStatus(worker) === 'destroyed'), 'WORKER_DELETE_PENDING', 'Destroy every assigned worker before removing gateway records.'); },
     });
     const durable = records;
-    const assignments = new AssignmentPolicy(assignmentFile.assignments, scope => store.getThread(scope).packageDigest);
+    const assignments = new AssignmentPolicy(assignmentFile.assignments, scope => store.getThread(scope).packageDigest, Date.now, {
+      deploymentFor: scope => store.getThread(scope), bindingFor: scope => store.assignmentBinding(scope),
+    });
     for (const approval of assignments.approvals) {
       assignments.allowedTools(approval); store.bindAssignment(approval, approval.assignmentId);
     }
@@ -122,7 +131,8 @@ export async function startControl(configPath: string, receipt?: ControlBootstra
     // Authenticated read-only tool discovery must complete before serving MCP requests.
     await market.gateway.initialize(lifetime.signal);
     const cloud = { apiKey: phalaKey, workspace: config.phala.workspace, timeoutMs: config.phala.apiTimeoutMs };
-    const provider = new PhalaWorkerProvider({ api: createPhalaApi(cloud), journal: new FileProvisionJournal(config.paths.provisionJournal), template: phalaTemplate as unknown as PhalaTemplate, timeoutMs: config.phala.provisionTimeoutMs });
+    const provisionJournal = new FileProvisionJournal(config.paths.provisionJournal);
+    const provider = new PhalaWorkerProvider({ api: createPhalaApi(cloud), journal: provisionJournal, template: phalaTemplate as unknown as PhalaTemplate, timeoutMs: config.phala.provisionTimeoutMs });
     const discoveryApi = createPhalaDiscoveryApi(cloud);
     const inventory = new PhalaAccountInventory({ api: discoveryApi, sink: store.pool, inventory: config.phala.inventory });
     const discovery = createPhalaWorkerDiscovery({ api: discoveryApi, routing: config.phala.routing, timeoutMs: config.phala.apiTimeoutMs });
@@ -159,6 +169,8 @@ export async function startControl(configPath: string, receipt?: ControlBootstra
     const backups = new ResticBackups({ repository: backupRepository, keys: new DstackBackupKeys({ socket: config.dstackEndpoint, rootEpoch: config.backup.rootEpoch, appEpoch: config.backup.appEpoch }), binary: config.backup.binary, timeoutMs: config.backup.timeoutMs, maxParallel: config.backup.maxParallel });
     service = createControlBootstrap({ store, auth, content: new ThreadContentStore(config.paths.content, config.limits.contentBytes), registry: new PackageRegistry(config.paths.packages, release.imageDigest), files: new FileCheckpointStore(config.paths.checkpoints, { limits: config.limits.checkpoint }), backups, stagingDirectory: config.paths.transferStaging,
       ...(bootstrapReceipt === undefined ? {} : { bootstrapReceipt }),
+      ...(operatorAuth === undefined ? {} : { operator: { auth: operatorAuth, journal: provisionJournal, template: phalaTemplate as unknown as PhalaTemplate,
+        assignments: createOperatorAssignmentHandler({ auth: operatorAuth, store, policy: assignments }) } }),
       provider, pool, refreshInventory: async () => { const result = await inventory.observe(lifetime.signal); invariant(result.complete, 'POOL_INVENTORY_UNKNOWN', 'Complete account inventory is required before provisioning.'); },
       release, readiness, identity: { cert: certificate, key }, certificatePath: config.certificatePath, dstackEndpoint: config.dstackEndpoint, modelProfiles: new Set(Object.keys(profiles)), inference: inferenceHandler, market: market.handler,
       removeGatewayState: scope => durable.removeThread(scope), onError, schedulerIntervalMs: config.schedulerIntervalMs, idleTimeoutMs: config.idleTimeoutMs, requestTimeoutMs: config.requestTimeoutMs,

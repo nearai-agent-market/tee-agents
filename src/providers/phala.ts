@@ -188,6 +188,8 @@ export class PhalaWorkerProvider implements WorkerProvider {
     this.#timeoutMs = options.timeoutMs ?? 60_000;
     invariant(Number.isSafeInteger(this.#timeoutMs) && this.#timeoutMs > 0 && this.#timeoutMs <= 300_000, 'PHALA_CONFIG_REQUIRED', 'Invalid provisioning deadline.');
   }
+  /** Public immutable identity only; never includes account credentials or commit tokens. */
+  get templateHash(): string { return this.#hash; }
   provision(requestId: string): Promise<{ workerId: string }> {
     invariant(/^[a-zA-Z0-9_-]{1,128}$/.test(requestId), 'INVALID_REQUEST_ID', 'Invalid provisioning request ID.');
     const existing = this.#pending.get(requestId);

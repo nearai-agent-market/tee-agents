@@ -30,6 +30,35 @@ test('sealed values are removed even on failure, while the receipt binds their e
   }
 });
 
+test('operator access is explicitly optional and has a fixed separate private credential path', () => {
+  const raw = sealedControl(); raw.credentials.operatorToken = 'synthetic-operator-only-credential-'.repeat(2);
+  const value = validateSealedControlConfiguration(raw);
+  const config = controlConfiguration(value, `${CONTROL_STATE_PATH}/private/generation`, { certificatePath: `${CONTROL_STATE_PATH}/tls/cert.pem`, keyPath: `${CONTROL_STATE_PATH}/tls/key.pem` });
+  assert.equal(config.operatorTokenPath, `${CONTROL_STATE_PATH}/private/generation/operator-token`);
+  assert.equal(JSON.stringify(config).includes(raw.credentials.operatorToken), false);
+  const old = controlConfiguration(validateSealedControlConfiguration(sealedControl()), `${CONTROL_STATE_PATH}/private/old`, { certificatePath: `${CONTROL_STATE_PATH}/tls/cert.pem`, keyPath: `${CONTROL_STATE_PATH}/tls/key.pem` });
+  assert.equal(Object.hasOwn(old, 'operatorTokenPath'), false);
+  config.operatorTokenPath = `${CONTROL_STATE_PATH}/packages/operator-token`;
+  assert.throws(() => validateControlConfiguration(config, `${CONTROL_STATE_PATH}/private/generation/control.json`), { code: 'CONTROL_PATH' });
+});
+
+test('operator credential cannot reuse tenant or service credentials, or an ambient credential reference', () => {
+  for (const field of ['tenant', 'phala', 'near', 'market', 's3'] as const) {
+    const raw = sealedControlS3(), token = 'synthetic-shared-credential-forbidden-'.repeat(2);
+    raw.credentials.operatorToken = token;
+    if (field === 'tenant') raw.documents.tenants.tenants[0]!.token = token;
+    else if (field === 'phala') raw.credentials.phalaApiKey = token;
+    else if (field === 'near') raw.credentials.nearApiKey = token;
+    else if (field === 'market') raw.credentials.marketToken = token;
+    else raw.credentials.backupS3!.AWS_SECRET_ACCESS_KEY = token;
+    assert.throws(() => validateSealedControlConfiguration(raw), { code: 'OPERATOR_CONFIG' });
+  }
+  for (const token of ['', 'short', '${OPERATOR_TOKEN}', 'x'.repeat(257), 'x'.repeat(50) + '\n']) {
+    const raw = sealedControl(); raw.credentials.operatorToken = token;
+    assert.throws(() => validateSealedControlConfiguration(raw), { code: 'OPERATOR_CONFIG' });
+  }
+});
+
 test('explicit S3 control configuration fixes the private credentials file and preserves KMS epochs', () => {
   const raw = sealedControlS3(); raw.settings.backup.rootEpoch = 5; raw.settings.backup.appEpoch = 7;
   const value = validateSealedControlConfiguration(raw);

@@ -59,7 +59,23 @@ export function createControlHandler(services: ApiServices): RequestListener {
       if (request.method === 'POST' && url.pathname === '/v1/threads') {
         const body = await jsonBody(request); fields(body, ['deploymentId']);
         invariant(typeof body.deploymentId === 'string', 'INVALID_REQUEST', 'deploymentId is required.', 400);
-        return send(response, 201, services.store.createThread(tenantId, body.deploymentId));
+        const key = request.headers['idempotency-key'];
+        invariant(typeof key === 'string', 'IDEMPOTENCY_REQUIRED', 'Idempotency-Key is required.', 400); identifier(key);
+        return send(response, 201, services.store.createThread(tenantId, body.deploymentId, key));
+      }
+      const lookup = /^\/v1\/thread-requests\/([a-zA-Z0-9_-]+)$/.exec(url.pathname);
+      if (request.method === 'GET' && lookup) {
+        invariant(url.search === '', 'INVALID_REQUEST', 'Thread lookup does not accept query parameters.', 400);
+        const thread = services.store.findThreadRequest(tenantId, identifier(lookup[1]!));
+        invariant(thread, 'NOT_FOUND', 'Thread request not found.', 404);
+        return send(response, 200, thread);
+      }
+      const messageLookup = /^\/v1\/threads\/([a-zA-Z0-9_-]+)\/message-requests\/([a-zA-Z0-9_-]+)$/.exec(url.pathname);
+      if (request.method === 'GET' && messageLookup) {
+        invariant(url.search === '', 'INVALID_REQUEST', 'Message lookup does not accept query parameters.', 400);
+        const message = services.store.messageRequest({ tenantId, threadId: identifier(messageLookup[1]!) }, identifier(messageLookup[2]!));
+        invariant(message, 'NOT_FOUND', 'Message request not found.', 404);
+        return send(response, 200, message);
       }
       const match = /^\/v1\/threads\/([a-zA-Z0-9_-]+)(?:\/(messages|resume|suspend|artifacts))?$/.exec(url.pathname);
       invariant(match, 'NOT_FOUND', 'Route not found.', 404);
