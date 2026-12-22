@@ -11,6 +11,7 @@ import { WarmPoolController } from '../../src/pool/controller.ts';
 import { ReadinessProof } from '../../src/pool/readiness.ts';
 import { FileProvisionJournal, PhalaWorkerProvider, type PhalaApi, type PhalaTemplate, type CloudWorker } from '../../src/providers/phala.ts';
 import { release, workerFixture } from '../pool/fixtures.ts';
+import type { PoolEntry } from '../../src/pool/contracts.ts';
 
 const token = 'synthetic-operator-' + 'o'.repeat(43), tenantToken = 'synthetic-tenant-' + 't'.repeat(43);
 const template: PhalaTemplate = { namePrefix: 'owned-test', dockerCompose: 'services:\n  supervisor:\n    image: registry.example/supervisor@sha256:' + '11'.repeat(32),
@@ -76,6 +77,47 @@ test('snapshot exposes finite durable owned identities and complete account coun
   for (const path of ['/v1/operator/pool?limit=101', '/v1/operator/pool?cursor=../other', '/v1/operator/pool?limit=1&limit=2', '/v1/operator/pool?unexpected=1']) assert((await request(path)).status >= 400);
   assert.equal((await request('/v1/operator/pool/drain', 'POST', token, '{}')).status, 400);
   assert.equal(f.calls.committed, 2); assert.equal(f.calls.destroyed.length, 0);
+});
+
+test('operator diagnostics expose actual boot retries and distinguish a known verification failure', async t => {
+  const f = await fixture(t, 1); await f.pool.tick();
+  const allocated = (await f.operator.snapshot()).entries[0]!;
+  assert.equal(allocated.lastErrorCode, null); assert.deepEqual(allocated.attempts, { provision: 1, readiness: 0, destroy: 0 });
+  await f.pool.tick(); // The real controller observes the synthetic discovery adapter still booting.
+  const booting = (await f.operator.snapshot()).entries[0]!;
+  assert.equal(booting.state, 'booting'); assert.equal(booting.lastErrorCode, 'WORKER_BOOTING');
+  assert.deepEqual(booting.attempts, { provision: 1, readiness: 1, destroy: 0 });
+  const stored = (await f.store.pool.snapshot()).entries.find(row => row.id === booting.id)!;
+  assert.equal(booting.nextAttemptAt, stored.nextAttemptAt);
+  await f.store.pool.update(stored.id, stored.revision, { state: 'quarantined', lastErrorCode: 'HEALTH_BOOTSTRAP_MISMATCH', attempts: { ...stored.attempts, readiness: 2 } });
+  const request = await httpFixture(t, f.operator), response = await request('/v1/operator/pool'); assert.equal(response.status, 200);
+  const verified = (await response.json()).entries[0];
+  assert.equal(verified.state, 'quarantined'); assert.equal(verified.lastErrorCode, 'HEALTH_BOOTSTRAP_MISMATCH'); assert.equal(verified.attempts.readiness, 2);
+});
+
+test('unknown secret-like diagnostic codes are redacted and extra attempt fields are never projected', async t => {
+  const f = await fixture(t, 1); await f.pool.tick(); const request = await httpFixture(t, f.operator);
+  for (const secret of ['PHALA_API_KEY_SYNTHETIC_SECRET_VALUE', 'BOOTSTRAP_TARGET_EXTRA_SECRET', 'Bearer synthetic-account-credential', '{"AWS_SECRET_ACCESS_KEY":"synthetic-value"}']) {
+    const stored = (await f.store.pool.snapshot()).entries.find(row => row.role === 'worker')!;
+    await f.store.pool.update(stored.id, stored.revision, { lastErrorCode: secret, attempts: { ...stored.attempts, environment: secret } as PoolEntry['attempts'] });
+    const response = await request('/v1/operator/pool'), text = await response.text(); assert.equal(response.status, 200);
+    assert.equal(JSON.parse(text).entries[0].lastErrorCode, 'UNKNOWN'); assert.equal(text.includes(secret), false);
+    assert.deepEqual(Object.keys(JSON.parse(text).entries[0].attempts).sort(), ['destroy', 'provision', 'readiness']);
+    for (const forbidden of [token, tenantToken, template.dockerCompose]) assert.equal(text.includes(forbidden), false);
+    const record = await f.journal.get(stored.requestId); assert(record?.prepared); assert.equal(text.includes(record.prepared.token), false);
+  }
+});
+
+test('invalid diagnostic counters or retry deadlines fail the bounded metadata response', async t => {
+  const f = await fixture(t, 1); await f.pool.tick(); const snapshot = await f.store.pool.snapshot(), own = snapshot.entries.find(row => row.role === 'worker')!;
+  for (const field of ['provision', 'readiness', 'destroy', 'nextAttemptAt'] as const) for (const value of [-1, 0.5, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    const altered = { ...own, ...(field === 'nextAttemptAt' ? { nextAttemptAt: value } : { attempts: { ...own.attempts, [field]: value } }) };
+    const mock = t.mock.method(f.store.pool, 'snapshot', async () => ({ ...snapshot, entries: [altered] }));
+    try { await assert.rejects(f.operator.snapshot(), { code: 'OPERATOR_METADATA' }); } finally { mock.mock.restore(); }
+  }
+  const stored = (await f.store.pool.snapshot()).entries.find(row => row.id === own.id)!;
+  await f.store.pool.update(stored.id, stored.revision, { nextAttemptAt: Number.MAX_SAFE_INTEGER });
+  assert.equal((await f.operator.snapshot()).entries[0]!.nextAttemptAt, Number.MAX_SAFE_INTEGER);
 });
 
 test('drain retires only owned unused workers, confirms deletion, persists draining and never refills', async t => {

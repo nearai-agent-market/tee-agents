@@ -33,9 +33,34 @@ export interface OperatorPoolOptions {
   timeoutMs?: number;
 }
 const states = new Set(['provisioning', 'booting', 'ready', 'leased', 'quarantined', 'destroy_pending', 'destroyed']);
+// Explicit public diagnostics vocabulary. Prefix/regex matching must never release
+// arbitrary provider errors, environment values or credentials as error codes.
+const diagnosticCodes = new Set([
+  'ATTEMPTS_EXHAUSTED', 'PROVIDER_UNAVAILABLE', 'PROVISION_CONFLICT', 'PROVISION_JOURNAL_INVALID', 'PROVISION_UNCERTAIN',
+  'PHALA_OPERATION_FAILED', 'PHALA_RESPONSE_INVALID', 'PHALA_DELETE_UNCONFIRMED', 'DELETE_UNCONFIRMED', 'DESTROY_AUTHORIZATION_REQUIRED',
+  'DISCOVERY_TIMEOUT', 'CONTROL_DISCOVERY_CANCELLED', 'PHALA_DISCOVERY_TIMEOUT', 'PHALA_DISCOVERY_UNAVAILABLE', 'PHALA_WORKER_CHANGED', 'PHALA_WORKER_IDENTITY',
+  'PHALA_ENDPOINT_DENIED', 'PHALA_ENDPOINT_IDENTITY', 'PHALA_ENDPOINT_INVALID', 'PHALA_NETWORK_INVALID', 'PHALA_ROUTING_POLICY',
+  'WORKER_ID_MISSING', 'WORKER_BOOTING', 'WORKER_FAILED', 'WORKER_USED', 'WORKER_NOT_HEALTHY',
+  'READINESS_UNAVAILABLE', 'READINESS_EXPIRED', 'BOOTSTRAP_EXPECTATION_REQUIRED', 'HEALTH_BOOTSTRAP_MISMATCH', 'HEALTH_IDENTITY_MISMATCH', 'HEALTH_RELEASE_MISMATCH',
+  'BOOTSTRAP_ALLOWLIST_CHANGED', 'BOOTSTRAP_CANCELLED', 'BOOTSTRAP_CONFLICT', 'BOOTSTRAP_ENVIRONMENT', 'BOOTSTRAP_JOURNAL',
+  'BOOTSTRAP_KEY_EVIDENCE_REQUIRED', 'BOOTSTRAP_KEY_EXPIRED', 'BOOTSTRAP_KEY_POLICY', 'BOOTSTRAP_KEY_UNTRUSTED', 'BOOTSTRAP_KMS_PIN',
+  'BOOTSTRAP_NOT_READY', 'BOOTSTRAP_OBSERVATION', 'BOOTSTRAP_TARGET', 'PHALA_BOOTSTRAP_UNAVAILABLE',
+  'TLS_REJECTED', 'TLS_PEER_MISSING', 'TLS_PIN_MISMATCH', 'ATTESTATION_REQUIRED', 'ATTESTATION_UNAVAILABLE', 'ATTESTATION_POLICY_REQUIRED',
+  'ATTESTATION_REJECTED', 'CHANNEL_BINDING_REJECTED', 'UNAPPROVED_RELEASE', 'WRONG_INSTANCE', 'VERIFIER_UNAVAILABLE',
+  'INVALID_EVIDENCE', 'INVALID_VERIFIER', 'INVALID_ORIGIN', 'ORIGIN_REJECTED', 'REDIRECT_REJECTED', 'RESPONSE_TOO_LARGE', 'EVIDENCE_EXPIRED', 'IDENTITY_EXPIRED',
+]);
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 function finite(value: number): number { invariant(Number.isSafeInteger(value) && value >= 0, 'OPERATOR_METADATA', 'Stored operator metadata is invalid.'); return value; }
 function hex(value: string, bytes: number): string { invariant(new RegExp(`^[a-f0-9]{${bytes * 2}}$`).test(value), 'OPERATOR_METADATA', 'Stored operator identity is invalid.'); return value; }
+function diagnostics(entry: PoolEntry) {
+  invariant(entry.attempts && typeof entry.attempts === 'object' && !Array.isArray(entry.attempts), 'OPERATOR_METADATA', 'Stored retry counters are invalid.');
+  return {
+    lastErrorCode: entry.lastErrorCode === undefined ? null : typeof entry.lastErrorCode === 'string' && diagnosticCodes.has(entry.lastErrorCode) ? entry.lastErrorCode : 'UNKNOWN',
+    attempts: { provision: finite(entry.attempts.provision), readiness: finite(entry.attempts.readiness), destroy: finite(entry.attempts.destroy) },
+    // MAX_SAFE_INTEGER is the pool's documented exhausted/no-further-retry sentinel.
+    nextAttemptAt: finite(entry.nextAttemptAt),
+  };
+}
 
 /** Read-only ownership enumeration plus an explicit drain. close() never calls this implicitly. */
 export class OperatorPoolService {
@@ -100,7 +125,7 @@ export class OperatorPoolService {
       invariant(states.has(entry.state) && typeof entry.everAssigned === 'boolean', 'OPERATOR_METADATA', 'Stored child state is invalid.');
       const provision = await this.#provision(entry), ready = entry.ready;
       if (ready) invariant(ready.workerId === entry.workerId && ready.identity.appId === provision.appId && ready.runtimeVersion === this.#options.release.runtimeVersion, 'OPERATOR_OWNERSHIP', 'Readiness evidence differs from the owned child.');
-      entries.push({ id: identifier(entry.id), requestId: identifier(entry.requestId), releaseId: identifier(entry.releaseId), revision: finite(entry.revision), state: entry.state,
+      entries.push({ id: identifier(entry.id), requestId: identifier(entry.requestId), releaseId: identifier(entry.releaseId), revision: finite(entry.revision), state: entry.state, ...diagnostics(entry),
         everAssigned: entry.everAssigned, workerId: entry.workerId === undefined ? null : canonicalManagementId(entry.workerId), provision,
         ready: ready ? { validUntil: finite(ready.validUntil), appId: hex(ready.identity.appId, 20), instanceId: hex(ready.identity.instanceId, 20),
           composeHash: hex(ready.identity.composeHash, 32), osImageHash: hex(ready.identity.osImageHash, 32), runtimeVersion: ready.runtimeVersion,

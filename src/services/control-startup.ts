@@ -31,6 +31,7 @@ import { GatewayRecords } from './gateway-records.ts';
 import { validateWorkerTemplate } from './worker-config.ts';
 import { admitGatewayCapability, assertGatewayLeaseActive } from './gateway-authorization.ts';
 import { validateControlBootstrapReceipt, type ControlBootstrapReceipt } from './control-health.ts';
+import { createControlWorkerDiscovery } from './control-discovery.ts';
 
 const onError = (error: unknown) => { process.stderr.write(`Control service: ${publicError(error).code}\n`); };
 async function secret(path: string): Promise<string> {
@@ -157,14 +158,7 @@ export async function startControl(configPath: string, receipt?: ControlBootstra
       },
     });
     pool = new WarmPoolController({ provider, inventory: store.pool, release, readiness, config: config.pool,
-      discover: async (workerId, signal) => {
-        const target = await bootstrapApi.inspect(workerId, signal);
-        invariant(target.workerId === workerId && target.composeHash === release.composeHash, 'BOOTSTRAP_TARGET', 'Discovered bootstrap target differs from the approved release.');
-        const result = await workerBootstrap.ensure(target, signal); if (result.phase !== 'ready') return undefined;
-        const found = await discovery(workerId, signal);
-        invariant(!found || found.appId === target.appId && found.instanceId === result.instanceId, 'BOOTSTRAP_TARGET', 'Worker identity changed after bootstrap.');
-        return found === undefined ? undefined : { ...found, bootstrapId: result.bootstrapId, environmentDigest: result.environmentDigest };
-      },
+      discover: createControlWorkerDiscovery({ composeHash: release.composeHash, api: bootstrapApi, bootstrap: workerBootstrap, discover: discovery, signal: lifetime.signal }),
     });
     const backups = new ResticBackups({ repository: backupRepository, keys: new DstackBackupKeys({ socket: config.dstackEndpoint, rootEpoch: config.backup.rootEpoch, appEpoch: config.backup.appEpoch }), binary: config.backup.binary, timeoutMs: config.backup.timeoutMs, maxParallel: config.backup.maxParallel });
     service = createControlBootstrap({ store, auth, content: new ThreadContentStore(config.paths.content, config.limits.contentBytes), registry: new PackageRegistry(config.paths.packages, release.imageDigest), files: new FileCheckpointStore(config.paths.checkpoints, { limits: config.limits.checkpoint }), backups, stagingDirectory: config.paths.transferStaging,

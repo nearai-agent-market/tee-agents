@@ -10,6 +10,7 @@ import type { CheckpointLimits } from '../storage/checkpoints.ts';
 import { DstackVerifier } from '../providers/attestation.ts';
 import { readPrivateJson } from './config-file.ts';
 import { S3BackupRepository } from '../backup/s3.ts';
+import { resolveControlPoolConfig } from './control-discovery.ts';
 
 export interface ControlBackupCommon { rootEpoch: number; appEpoch: number; binary: string; timeoutMs: number; maxParallel: number }
 export interface ControlS3Location { endpoint: string; bucket: string; prefix: string; region: string; pageSize: number; maxPages: number; maxEntries: number }
@@ -86,6 +87,7 @@ export function validateControlConfiguration(raw: unknown, configPath: string): 
   invariant(Number.isSafeInteger(config.pool.desiredReady) && config.pool.desiredReady >= 0 && config.pool.desiredReady <= config.pool.maxLive, 'CONTROL_CONFIG', 'Explicit ready capacity must fit the account limit.');
   for (const value of [config.backup.rootEpoch, config.backup.appEpoch]) invariant(Number.isSafeInteger(value) && value >= 0, 'BACKUP_KMS', 'Recovery requires explicit dstack key epochs.');
   for (const value of [config.readiness.evidenceTimeoutMs, config.readiness.healthTimeoutMs, config.readiness.readyLifetimeMs, config.phala.apiTimeoutMs, config.phala.provisionTimeoutMs, config.bootstrap.timeoutMs, config.backup.timeoutMs]) positiveInteger(value, 3_600_000);
+  config.pool = resolveControlPoolConfig(config.pool, { bootstrapTimeoutMs: config.bootstrap.timeoutMs, apiTimeoutMs: config.phala.apiTimeoutMs });
   positiveInteger(config.backup.maxParallel, 50); positiveInteger(config.limits.contentBytes, 16 * 1024 * 1024); positiveInteger(config.limits.gatewayRecordBytes, 16 * 1024 * 1024); positiveInteger(config.limits.gatewayThreadBytes, 1024 ** 3);
   invariant(config.limits.gatewayThreadBytes >= config.limits.gatewayRecordBytes && config.limits.gatewayRecordBytes >= Math.ceil(config.market.limits.maxArtifactBytes * 4 / 3) + 4096, 'GATEWAY_LIMIT', 'Durable records must fit the explicitly bounded artifact payload.');
   invariant(typeof config.phala.workspace === 'string' && config.phala.workspace.trim().length > 0 && typeof config.bootstrap.pinnedKmsSigningKey === 'string' && /^(02|03)[a-f0-9]{64}$/.test(config.bootstrap.pinnedKmsSigningKey), 'CONTROL_CONFIG', 'Explicit workspace and approved KMS signer are required.');

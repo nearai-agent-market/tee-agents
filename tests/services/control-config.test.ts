@@ -21,8 +21,27 @@ test('explicit control config accepts the measured local verifier and snapshots 
   const raw = config(); const validated = validateControlConfiguration(raw, '/private/control.json');
   raw.pool.maxLive = 999; assert.equal(validated.pool.maxLive, 5);
   assert.equal(validated.readiness.verifierOrigin, 'http://verifier:8080');
+  assert.equal(validated.pool.discoveryTimeoutMs, 121000);
   const legacy = config(); legacy.bootstrap.keyEvidence = 'legacy-pinned-root';
   assert.equal(validateControlConfiguration(legacy, '/private/control.json').bootstrap.keyEvidence, 'legacy-pinned-root');
+});
+
+test('control discovery budget covers bootstrap and both management stages before startup', () => {
+  const raw = config(); raw.bootstrap.timeoutMs = 300000;
+  assert.equal(validateControlConfiguration(raw, '/private/control.json').pool.discoveryTimeoutMs, 361000);
+  raw.pool.discoveryTimeoutMs = 360000;
+  assert.throws(() => validateControlConfiguration(raw, '/private/control.json'), { code: 'CONTROL_DISCOVERY_BUDGET' });
+  raw.pool.discoveryTimeoutMs = 361000;
+  assert.equal(validateControlConfiguration(raw, '/private/control.json').pool.discoveryTimeoutMs, 361000);
+  raw.pool.discoveryTimeoutMs = 3600000;
+  assert.equal(validateControlConfiguration(raw, '/private/control.json').pool.discoveryTimeoutMs, 3600000);
+  for (const change of [
+    (value: ControlConfiguration) => { value.pool.discoveryTimeoutMs = 3600001; },
+    (value: ControlConfiguration) => { value.pool.discoveryTimeoutMs = Number.MAX_SAFE_INTEGER; },
+    (value: ControlConfiguration) => { value.pool.discoveryTimeoutMs = 1.5; },
+    (value: ControlConfiguration) => { value.bootstrap.timeoutMs = 300001; },
+    (value: ControlConfiguration) => { value.phala.apiTimeoutMs = 120001; },
+  ]) { const invalid = config(); change(invalid); assert.throws(() => validateControlConfiguration(invalid, '/private/control.json')); }
 });
 
 test('missing policies, credential paths under agent data, overlapping roots and remote plaintext verifier are rejected before startup', () => {
