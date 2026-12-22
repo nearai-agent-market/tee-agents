@@ -1,0 +1,24 @@
+{
+  "version": "red-timmy/read-only-review@1",
+  "categories": [
+    "authorization and tenant isolation",
+    "untrusted input handling",
+    "file and subprocess boundaries",
+    "outbound request restrictions",
+    "secret handling and output controls",
+    "deserialization and defaults",
+    "concurrency and lifecycle correctness",
+    "bounded resource use and paid-call admission",
+    "instruction and tool authorization boundaries",
+    "application logic"
+  ],
+  "required_evidence": ["authorized scope", "relative source path", "relevant source line", "preconditions", "affected principal", "impact", "verification method", "concrete fix"],
+  "followup_kinds": ["question", "mistake", "more_work", "out_of_scope", "thanks"],
+  "followup_character_limit": 1200,
+  "report_files": ["findings.md", "verdict.json"],
+  "optional_report_files": ["suggested-fixes.diff"],
+  "result_schema": "red-review/verdict@1",
+  "execution_policy": "platform-authorized safe local checks only",
+  "source_access": "one authorized read-only snapshot",
+  "evidence_owner": "platform"
+}

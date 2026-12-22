@@ -1,0 +1,191 @@
+import { InferenceError, checkSignal, requireInference } from './errors.ts';
+import { object } from './policy.ts';
+import type { InferenceLimits, ValidatedChat, VerifiedOutput } from './types.ts';
+
+export interface ParsedCompletion extends VerifiedOutput {
+  id: string;
+  completionTokens: number;
+  totalTokens: number;
+}
+
+export async function readBoundedBody(body: ReadableStream<Uint8Array> | null, maximum: number, signal: AbortSignal): Promise<Uint8Array> {
+  requireInference(body, 'INFERENCE_RESPONSE');
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const cancel = () => { void reader.cancel().catch(() => undefined); };
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    checkSignal(signal);
+    while (true) {
+      const next = await reader.read();
+      checkSignal(signal);
+      if (next.done) break;
+      size += next.value.byteLength;
+      requireInference(size <= maximum, 'INFERENCE_LIMIT');
+      chunks.push(next.value);
+    }
+    const bytes = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+    return bytes;
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error;
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    reader.releaseLock();
+  }
+}
+
+function parseJson(text: string): unknown {
+  try { return JSON.parse(text); } catch { throw new InferenceError('INFERENCE_RESPONSE'); }
+}
+
+interface ToolFragment { id: string; name: string; args: string }
+
+function validTools(tools: ToolFragment[], request: ValidatedChat): void {
+  const ids = new Set<string>();
+  for (const tool of tools) {
+    requireInference(tool.id.length > 0 && !ids.has(tool.id) && request.toolNames.has(tool.name), 'INFERENCE_RESPONSE');
+    ids.add(tool.id);
+    requireInference(object(parseJson(tool.args)), 'INFERENCE_RESPONSE');
+  }
+}
+
+function usage(value: unknown, request: ValidatedChat, limits: InferenceLimits): { completionTokens: number; totalTokens: number } {
+  requireInference(object(value), 'INFERENCE_RESPONSE');
+  for (const key of ['prompt_tokens', 'completion_tokens', 'total_tokens']) requireInference(Number.isSafeInteger(value[key]) && Number(value[key]) >= 0, 'INFERENCE_RESPONSE');
+  requireInference(Number(value.total_tokens) === Number(value.prompt_tokens) + Number(value.completion_tokens), 'INFERENCE_RESPONSE');
+  requireInference(Number(value.completion_tokens) <= request.outputTokens && Number(value.total_tokens) <= limits.maxTotalTokens, 'INFERENCE_LIMIT');
+  return { completionTokens: Number(value.completion_tokens), totalTokens: Number(value.total_tokens) };
+}
+
+function envelope(value: unknown, request: ValidatedChat, kind: string): asserts value is Record<string, unknown> {
+  requireInference(object(value) && value.error === undefined && value.object === kind && value.model === request.model, 'INFERENCE_RESPONSE');
+  requireInference(typeof value.id === 'string' && value.id.length > 0 && value.id.length <= 256, 'INFERENCE_RESPONSE');
+  requireInference(Array.isArray(value.choices) && value.choices.length <= 1, 'INFERENCE_RESPONSE');
+}
+
+function deltaFields(value: Record<string, unknown>): void {
+  if (value.role !== undefined) requireInference(value.role === 'assistant', 'INFERENCE_RESPONSE');
+  for (const key of ['content', 'refusal', 'reasoning', 'reasoning_content', 'reasoning_text']) {
+    requireInference(value[key] === undefined || value[key] === null || typeof value[key] === 'string', 'INFERENCE_RESPONSE');
+  }
+}
+
+function finish(reason: unknown, tools: ToolFragment[], request: ValidatedChat): void {
+  requireInference(reason === 'stop' || reason === 'tool_calls', 'INFERENCE_RESPONSE');
+  requireInference((reason === 'tool_calls') === (tools.length > 0), 'INFERENCE_RESPONSE');
+  validTools(tools, request);
+}
+
+function parseCompletion(text: string, request: ValidatedChat, limits: InferenceLimits): Omit<ParsedCompletion, keyof VerifiedOutput> {
+  const value = parseJson(text);
+  envelope(value, request, 'chat.completion');
+  const choices = value.choices as unknown[];
+  requireInference(choices.length === 1 && object(choices[0]), 'INFERENCE_RESPONSE');
+  const choice = choices[0];
+  requireInference(choice.index === 0 && object(choice.message) && choice.message.role === 'assistant', 'INFERENCE_RESPONSE');
+  deltaFields(choice.message);
+  const tools: ToolFragment[] = [];
+  if (choice.message.tool_calls !== undefined) {
+    requireInference(Array.isArray(choice.message.tool_calls), 'INFERENCE_RESPONSE');
+    for (const call of choice.message.tool_calls) {
+      requireInference(object(call) && typeof call.id === 'string' && call.type === 'function' && object(call.function) && typeof call.function.name === 'string' && typeof call.function.arguments === 'string', 'INFERENCE_RESPONSE');
+      tools.push({ id: call.id, name: call.function.name, args: call.function.arguments });
+    }
+  }
+  finish(choice.finish_reason, tools, request);
+  return { id: String(value.id), ...usage(value.usage, request, limits) };
+}
+
+function parseStream(text: string, request: ValidatedChat, limits: InferenceLimits): Omit<ParsedCompletion, keyof VerifiedOutput> {
+  let id: string | undefined;
+  let terminal = false;
+  let done = false;
+  let responseUsage: ReturnType<typeof usage> | undefined;
+  const tools = new Map<number, ToolFragment>();
+  let data: string[] = [];
+  const dispatch = () => {
+    if (data.length === 0) return;
+    const payload = data.join('\n');
+    data = [];
+    requireInference(!done, 'INFERENCE_RESPONSE');
+    if (payload === '[DONE]') {
+      requireInference(terminal && responseUsage, 'INFERENCE_RESPONSE');
+      done = true;
+      return;
+    }
+    const chunk = parseJson(payload);
+    envelope(chunk, request, 'chat.completion.chunk');
+    if (id === undefined) id = String(chunk.id);
+    requireInference(chunk.id === id, 'INFERENCE_RESPONSE');
+    const choices = chunk.choices as unknown[];
+    if (chunk.usage !== undefined && chunk.usage !== null) {
+      requireInference(responseUsage === undefined, 'INFERENCE_RESPONSE');
+      responseUsage = usage(chunk.usage, request, limits);
+    }
+    if (choices.length === 0) {
+      requireInference(terminal && chunk.usage !== undefined && chunk.usage !== null, 'INFERENCE_RESPONSE');
+      return;
+    }
+    requireInference(!terminal && object(choices[0]) && choices[0].index === 0 && object(choices[0].delta), 'INFERENCE_RESPONSE');
+    const choice = choices[0];
+    const delta = choice.delta as Record<string, unknown>;
+    deltaFields(delta);
+    if (delta.tool_calls !== undefined) {
+      requireInference(Array.isArray(delta.tool_calls), 'INFERENCE_RESPONSE');
+      for (const call of delta.tool_calls) {
+        requireInference(object(call) && Number.isSafeInteger(call.index) && Number(call.index) >= 0 && Number(call.index) < 256, 'INFERENCE_RESPONSE');
+        const index = Number(call.index);
+        const tool = tools.get(index) ?? { id: '', name: '', args: '' };
+        if (call.id !== undefined) { requireInference(typeof call.id === 'string', 'INFERENCE_RESPONSE'); tool.id += call.id; }
+        if (call.type !== undefined) requireInference(call.type === 'function', 'INFERENCE_RESPONSE');
+        if (call.function !== undefined) {
+          requireInference(object(call.function), 'INFERENCE_RESPONSE');
+          if (call.function.name !== undefined) { requireInference(typeof call.function.name === 'string', 'INFERENCE_RESPONSE'); tool.name += call.function.name; }
+          if (call.function.arguments !== undefined) { requireInference(typeof call.function.arguments === 'string', 'INFERENCE_RESPONSE'); tool.args += call.function.arguments; }
+        }
+        tools.set(index, tool);
+      }
+    }
+    if (choice.finish_reason !== undefined && choice.finish_reason !== null) {
+      requireInference([...tools.keys()].every((key, index) => key === index), 'INFERENCE_RESPONSE');
+      finish(choice.finish_reason, [...tools.values()], request);
+      terminal = true;
+    }
+  };
+  for (const line of text.split(/\r\n|\n|\r/)) {
+    if (line === '') { dispatch(); continue; }
+    if (line.startsWith(':')) continue;
+    const colon = line.indexOf(':');
+    const field = colon < 0 ? line : line.slice(0, colon);
+    let value = colon < 0 ? '' : line.slice(colon + 1);
+    if (value.startsWith(' ')) value = value.slice(1);
+    if (field === 'data') data.push(value);
+    else requireInference(field === 'event' && value === 'message', 'INFERENCE_RESPONSE');
+  }
+  requireInference(data.length === 0 && done && terminal && id && responseUsage, 'INFERENCE_RESPONSE');
+  return { id, ...responseUsage };
+}
+
+export async function collectCompletion(response: Response, request: ValidatedChat, limits: InferenceLimits, signal: AbortSignal): Promise<ParsedCompletion> {
+  let body: Uint8Array | undefined;
+  try {
+    if (!response.ok) throw new InferenceError('INFERENCE_UPSTREAM');
+    const contentType = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
+    requireInference(contentType === (request.stream ? 'text/event-stream' : 'application/json'), 'INFERENCE_RESPONSE');
+    const declared = response.headers.get('content-length');
+    if (declared !== null) requireInference(/^\d+$/.test(declared) && Number(declared) <= limits.responseBytes, 'INFERENCE_LIMIT');
+    body = await readBoundedBody(response.body, limits.responseBytes, signal);
+    let text: string;
+    try { text = new TextDecoder('utf-8', { fatal: true }).decode(body); } catch { throw new InferenceError('INFERENCE_RESPONSE'); }
+    const completion = request.stream ? parseStream(text, request, limits) : parseCompletion(text, request, limits);
+    return { ...completion, body, contentType };
+  } catch (error) {
+    body?.fill(0);
+    await response.body?.cancel().catch(() => undefined);
+    throw error;
+  }
+}

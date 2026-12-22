@@ -1,0 +1,13 @@
+{
+  "releases": [
+    {
+      "appId": "REQUIRED_REVIEWED_APP_ID",
+      "composeHash": "REQUIRED_REVIEWED_APP_COMPOSE_SHA256",
+      "osImageHash": "REQUIRED_REVIEWED_PRODUCTION_OS_SHA256",
+      "keyProviderId": "REQUIRED_REVIEWED_KMS_ID_HEX",
+      "minimumAppEpoch": 0
+    }
+  ],
+  "allowedAdvisoryIds": [],
+  "expectedInstanceId": "REQUIRED_TARGET_WORKER_INSTANCE_ID"
+}

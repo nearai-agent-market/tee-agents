@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/local/bin/node /opt/tee-agents/src/browser/main.ts "$@"

@@ -1,0 +1,15 @@
+apiVersion: tee-agents/v1
+name: red-timmy
+runtime: opencode@2.6.7
+instructions: instructions.md
+modelProfile: confidential-review
+include:
+  - instructions.md
+  - verdict.schema.json
+  - review-rules.json
+  - README.md
+tools:
+  - shell
+  - files
+  - browser-local
+  - market-mcp

@@ -1,0 +1,123 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { ControlStore } from '../../src/control/store.ts';
+import type { CheckpointRef } from '../../src/core/contracts.ts';
+import type { PoolEntry, ReserveWorkerInput } from '../../src/pool/contracts.ts';
+import { ReadinessProof } from '../../src/pool/readiness.ts';
+import { release, workerFixture } from './fixtures.ts';
+
+function fixture(t: TestContext) {
+  const directory = mkdtempSync(join(tmpdir(), 'tee-pool-store-'));
+  const options = { path: join(directory, 'control.sqlite'), authorityDirectory: join(directory, 'authority'), mode: 'phala' as const };
+  let store = new ControlStore(options);
+  const version = { runtimeVersion: release.runtimeVersion, imageDigest: release.imageDigest, stateFormat: 1 as const, packageDigest: 'sha256:' + 'ab'.repeat(32) };
+  const deployment = store.createDeployment('tenant-a', version, 'manifest-a');
+  const thread = store.createThread('tenant-a', deployment);
+  t.after(() => { store.close(); rmSync(directory, { recursive: true, force: true }); });
+  return { get store() { return store; }, thread, version, reopen() { store.close(); store = new ControlStore(options); } };
+}
+function reservation(id: string, patch: Partial<ReserveWorkerInput> = {}): ReserveWorkerInput {
+  return { id, requestId: 'request-' + id, releaseId: release.id, now: Date.now(), maxLive: 4, desiredPipeline: 3, maxProvisioning: 3, maxInventoryAgeMs: 30_000, ...patch };
+}
+async function reserveBooting(store: ControlStore, id = 'worker'): Promise<PoolEntry> {
+  store.pool.observeAccount([], true, Date.now());
+  const row = await store.pool.reserveWorker(reservation(id)); assert(row);
+  const booting = await store.pool.update(row.id, row.revision, { state: 'booting', workerId: 'cvm-test', attempts: { provision: 1, readiness: 2, destroy: 0 } }); assert(booting);
+  return booting;
+}
+
+test('SQLite pool capacity includes account CVMs and pending intents across restart', async t => {
+  const f = fixture(t);
+  assert.equal(await f.store.pool.reserveWorker(reservation('unknown')), undefined);
+  f.store.pool.observeAccount(['cvm-control', 'cvm-build'], true, Date.now());
+  const first = await f.store.pool.reserveWorker(reservation('first')); assert(first);
+  const second = await f.store.pool.reserveWorker(reservation('second')); assert(second);
+  assert.equal(await f.store.pool.reserveWorker(reservation('overflow')), undefined);
+  f.reopen();
+  const snapshot = await f.store.pool.snapshot(); assert.equal(snapshot.entries.length, 4);
+  assert.equal(snapshot.entries.find(row => row.id === 'first')?.requestId, first.requestId);
+  assert.equal(await f.store.pool.reserveWorker(reservation('after-restart')), undefined);
+});
+
+test('SQLite atomically enforces provisioning budget and cannot overwrite a request identity', async t => {
+  const f = fixture(t); f.store.pool.observeAccount([], true, Date.now());
+  const first = await f.store.pool.reserveWorker(reservation('first', { maxProvisioning: 1 })); assert(first);
+  assert.equal(await f.store.pool.reserveWorker(reservation('second', { maxProvisioning: 1 })), undefined);
+  await f.store.pool.update(first.id, first.revision, { state: 'booting', workerId: 'cvm-first' });
+  await f.store.pool.reserveWorker(reservation('first', { requestId: 'different-request' })).catch(() => undefined);
+  const saved = (await f.store.pool.snapshot()).entries.find(row => row.id === first.id)!;
+  assert.equal(saved.requestId, first.requestId); assert.equal(saved.state, 'booting'); assert.equal(saved.workerId, 'cvm-first');
+});
+
+test('a cloud observation racing provision completion merges one identity without releasing capacity', async t => {
+  const f = fixture(t); f.store.pool.observeAccount([], true, Date.now());
+  const intent = await f.store.pool.reserveWorker(reservation('creating')); assert(intent);
+  f.store.pool.observeAccount(['cvm-created'], true, Date.now());
+  assert.equal((await f.store.pool.snapshot()).entries.length, 2);
+  await f.store.pool.update(intent.id, intent.revision, { state: 'booting', workerId: 'cvm-created' });
+  const snapshot = await f.store.pool.snapshot(); assert.equal(snapshot.entries.length, 1);
+  assert.equal(snapshot.entries[0]!.requestId, intent.requestId);
+  assert.equal(snapshot.entries[0]!.workerId, 'cvm-created');
+});
+
+test('actual TLS readiness admission and lease allocation share a durable revision', async t => {
+  const f = fixture(t); const worker = await workerFixture(); t.after(() => worker.close());
+  const booting = await reserveBooting(f.store);
+  assert.throws(() => f.store.registerReadyWorker({ workerId: 'forged', endpoint: worker.discovery.origin, evidenceRef: 'caller-boolean', mode: 'phala', validUntil: Date.now() + 10_000 }), /verified channel/);
+  const proof = await ReadinessProof.verify(worker.discovery, release, worker.readiness, AbortSignal.timeout(10_000));
+  const ready = await f.store.pool.markReady(booting.id, booting.revision, proof); assert(ready);
+  assert.equal(ready.attempts.readiness, 0);
+  const lease = f.store.allocate(f.thread); assert.equal(lease.workerId, 'cvm-test');
+  const used = (await f.store.pool.snapshot()).entries.find(row => row.id === ready.id)!;
+  assert.equal(used.state, 'leased'); assert.equal(used.everAssigned, true); assert(used.revision > ready.revision);
+  assert.equal(await f.store.pool.markReady(ready.id, ready.revision, proof), undefined);
+  await assert.rejects(f.store.pool.markReady(used.id, used.revision, proof), /eligible|Spent/);
+  f.reopen(); assert.equal(f.store.allocate(f.thread).workerId, lease.workerId);
+  assert.equal((await f.store.pool.snapshot()).entries[0]!.everAssigned, true);
+});
+
+test('refresh removes allocator eligibility until another actual channel verification succeeds', async t => {
+  const f = fixture(t); const worker = await workerFixture(); t.after(() => worker.close());
+  const booting = await reserveBooting(f.store);
+  const proof = await ReadinessProof.verify(worker.discovery, release, worker.readiness, AbortSignal.timeout(10_000));
+  const ready = await f.store.pool.markReady(booting.id, booting.revision, proof); assert(ready);
+  const refreshing = await f.store.pool.update(ready.id, ready.revision, { state: 'booting', nextAttemptAt: Date.now() }); assert(refreshing);
+  assert.throws(() => f.store.allocate(f.thread), /No eligible ready worker/);
+  const refreshedProof = await ReadinessProof.verify(worker.discovery, release, worker.readiness, AbortSignal.timeout(10_000));
+  const refreshed = await f.store.pool.markReady(refreshing.id, refreshing.revision, refreshedProof); assert(refreshed);
+  assert.equal(f.store.allocate(f.thread).workerId, 'cvm-test');
+});
+
+test('durable drain mode rejects new readiness admission and fresh lease allocation', async t => {
+  const f = fixture(t); const worker = await workerFixture(); t.after(() => worker.close());
+  const booting = await reserveBooting(f.store);
+  const proof = await ReadinessProof.verify(worker.discovery, release, worker.readiness, AbortSignal.timeout(10_000));
+  await f.store.pool.setMode('draining');
+  let admitted: PoolEntry | undefined;
+  try { admitted = await f.store.pool.markReady(booting.id, booting.revision, proof); } catch { /* fail closed may throw */ }
+  assert.equal(admitted, undefined);
+  await f.store.pool.setMode('active');
+  const ready = await f.store.pool.markReady(booting.id, booting.revision, proof); assert(ready);
+  await f.store.pool.setMode('draining'); f.reopen();
+  assert.throws(() => f.store.allocate(f.thread), /draining|maintenance/i);
+});
+
+test('only the committed current checkpoint transaction authorizes pool destruction', async t => {
+  const f = fixture(t); const worker = await workerFixture(); t.after(() => worker.close());
+  const booting = await reserveBooting(f.store);
+  const proof = await ReadinessProof.verify(worker.discovery, release, worker.readiness, AbortSignal.timeout(10_000));
+  await f.store.pool.markReady(booting.id, booting.revision, proof);
+  const lease = f.store.allocate(f.thread);
+  assert.throws(() => f.store.finishSuspend(lease, 'missing-checkpoint'), /checkpoint/);
+  assert.equal((await f.store.pool.snapshot()).entries[0]!.state, 'leased');
+  const checkpoint: CheckpointRef = { ...f.thread, ...f.version, id: 'checkpoint-current', digest: 'sha256:' + 'bc'.repeat(32), bytes: 42, createdAt: Date.now(), generation: lease.generation, interrupted: false };
+  f.store.putBackupReceipt(checkpoint, { tenantId: f.thread.tenantId, threadId: f.thread.threadId, snapshotId: 'cd'.repeat(32), sourcePath: '/private/checkpoint-test', format: 1 });
+  f.store.beginCheckpoint(lease); f.store.commitCheckpoint(lease, checkpoint); f.store.finishSuspend(lease, checkpoint.id);
+  const deleting = (await f.store.pool.snapshot()).entries[0]!;
+  assert.equal(deleting.state, 'destroy_pending');
+  assert.deepEqual(deleting.destroyAuthorization, { kind: 'checkpoint_committed', threadId: f.thread.threadId, checkpointId: checkpoint.id, generation: lease.generation });
+  assert.equal(deleting.everAssigned, true);
+});

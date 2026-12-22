@@ -1,0 +1,170 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { MarketGateway } from '../../src/market/gateway.ts';
+import { fixture, limits } from './fixtures.ts';
+
+test('authenticated discovery is required and exposes only granted local tools', async () => {
+  const f = fixture();
+  await assert.rejects(f.gateway.call(f.context, 'market_get_assignment', {}), { code: 'MARKET_COMPATIBILITY' });
+  await f.initialize(); assert.deepEqual(f.events.slice(0, 2), ['initialize', 'discover']);
+  const tools = f.gateway.tools({ ...f.context, allowedTools: new Set(['market_read_messages']) });
+  assert.deepEqual(tools.map(t => t.name), ['market_read_messages']);
+  assert.equal(JSON.stringify(tools).includes('assignment_id'), false);
+  await assert.rejects(f.gateway.call(f.context, 'github__write_file', {}), { code: 'MARKET_SCOPE' });
+});
+
+test('missing tools, unsupported schema constraints and changed routing schemas block discovery', async () => {
+  for (const change of [
+    (f: ReturnType<typeof fixture>) => { f.tools.splice(f.tools.findIndex(t => t.name.endsWith('confirm_upload')), 1); },
+    (f: ReturnType<typeof fixture>) => { f.tools[1]!.inputSchema.anyOf = [{ type: 'object' }]; },
+    (f: ReturnType<typeof fixture>) => { (f.tools[1]!.inputSchema.properties as Record<string, unknown>).assignment_id = { type: 'integer' }; },
+    (f: ReturnType<typeof fixture>) => { f.tools[1]!.inputSchema.required = ['foreign_route']; },
+  ]) {
+    const f = fixture(); change(f);
+    await assert.rejects(f.initialize(), { code: 'MARKET_COMPATIBILITY' }); assert.equal(f.calls.length, 0);
+  }
+});
+
+test('worker assignment projection omits every other assignment and injects its binding upstream', async () => {
+  const f = fixture(); await f.initialize();
+  const result = await f.gateway.call(f.context, 'market_get_assignment', {});
+  assert.equal(JSON.stringify(result).includes('Foreign'), false);
+  await f.gateway.call(f.context, 'market_read_messages', {});
+  assert.deepEqual(f.calls.at(-1), { name: 'marketplace__read_messages', args: { assignment_id: 'assignment-a', limit: 100, offset: 0 } });
+  for (const extra of ['assignment_id', 'assignmentId', 'tenantId', 'job_id', 'url', 'apiKey']) {
+    await assert.rejects(f.gateway.call(f.context, 'market_send_message', { request_key: 'one', body: 'hello', [extra]: 'foreign' }), { code: 'MARKET_REQUEST' });
+  }
+  assert.equal(f.calls.filter(c => c.name.endsWith('send_message')).length, 0);
+});
+
+test('private upstream token, URLs, cross-assignment messages and metadata are not passed through', async () => {
+  const f = fixture(); await f.initialize(); const credential = 'aat_' + '1'.repeat(32);
+  f.state.respond = async () => ({ assignmentId: 'assignment-a', messages: [{ id: 'message-a', body: `See https://storage.example/x?sig=private and ${credential}`, secret: 'private', attachments: [] }] });
+  const result = JSON.stringify(await f.gateway.call(f.context, 'market_read_messages', {}));
+  assert.equal(result.includes('https://'), false); assert.equal(result.includes(credential), false); assert.equal(result.includes('"secret"'), false);
+  f.state.respond = async () => ({ messages: [{ assignmentId: 'assignment-b', body: 'Foreign private body' }] });
+  await assert.rejects(f.gateway.call(f.context, 'market_read_messages', {}), { code: 'MARKET_SCOPE' });
+});
+
+test('durable intent precedes each mutation, completed response is replayed without upstream retry', async () => {
+  const f = fixture(); await f.initialize();
+  const args = { request_key: 'send-one', body: 'Approved result' };
+  const first = await f.gateway.call(f.context, 'market_send_message', args);
+  assert.deepEqual(await f.gateway.call(f.context, 'market_send_message', args), first);
+  assert.equal(f.calls.length, 1);
+  assert.ok(f.events.indexOf('prepare') < f.events.indexOf('sending'));
+  assert.ok(f.events.indexOf('sending') < f.events.indexOf('marketplace__send_message'));
+  assert.deepEqual(f.calls[0]!.args, { assignment_id: 'assignment-a', body: 'Approved result', client_request_id: 'send-one', attachment_ids: [] });
+  await assert.rejects(f.gateway.call(f.context, 'market_send_message', { ...args, body: 'Changed content' }));
+  assert.equal(f.calls.length, 1);
+});
+
+test('ambiguous side effect survives gateway replacement and neither same nor fresh keys resend', async () => {
+  const f = fixture(); await f.initialize();
+  f.state.respond = async () => { throw new Error('lost acknowledgment with private URL'); };
+  await assert.rejects(f.gateway.call(f.context, 'market_start_assignment', { request_key: 'start-one' }), { code: 'MARKET_UNAVAILABLE' });
+  const next = new MarketGateway(f.dependencies, limits); await next.initialize(f.abort.signal);
+  await assert.rejects(next.call(f.context, 'market_start_assignment', { request_key: 'start-one' }), { code: 'MARKET_UNKNOWN' });
+  await assert.rejects(next.call(f.context, 'market_start_assignment', { request_key: 'start-two' }), { code: 'MARKET_UNKNOWN' });
+  assert.equal(f.calls.length, 1); assert.equal([...f.intents.values()][0]!.status, 'unknown');
+  await next.reconcile(f.context, 'intent-1', 'proof-independent-observation');
+  f.state.respond = async () => ({ accepted: true });
+  await next.call(f.context, 'market_start_assignment', { request_key: 'start-two' });
+  assert.equal(f.calls.length, 2);
+});
+
+test('concurrent duplicate requests claim a durable mutation once', async () => {
+  const f = fixture(); await f.initialize();
+  const outcomes = await Promise.allSettled(Array.from({ length: 5 }, () => f.gateway.call(f.context, 'market_start_assignment', { request_key: 'same-key' })));
+  assert.ok(outcomes.some(x => x.status === 'fulfilled')); assert.equal(f.calls.length, 1);
+});
+
+test('cancelled or fenced operations release no successful data and do not send new mutations', async () => {
+  for (const cancel of ['abort', 'fence']) {
+    const f = fixture(); await f.initialize();
+    f.state.respond = async () => { if (cancel === 'abort') f.abort.abort(); else f.fence(); return { messages: [{ body: 'Never released' }] }; };
+    await assert.rejects(f.gateway.call(f.context, 'market_read_messages', {}), { code: cancel === 'abort' ? 'MARKET_CANCELLED' : 'MARKET_SCOPE' });
+    await assert.rejects(f.gateway.call(f.context, 'market_start_assignment', { request_key: 'after-cancel' }));
+    assert.equal(f.calls.length, 1);
+  }
+});
+
+test('output authorization denial never sends report or upload bytes', async () => {
+  const f = fixture({ async approveOutput() { throw new Error('private policy detail'); } }); await f.initialize();
+  await assert.rejects(f.gateway.call(f.context, 'market_submit_deliverable', { request_key: 'blocked', markdown: 'Private source' }), { code: 'MARKET_OUTPUT_DENIED' });
+  assert.equal(f.calls.length, 0); assert.equal(f.events.includes('PUT'), false);
+});
+
+test('artifact stage/read/upload/confirm/submission keeps credentials and URL transport behind handles', async () => {
+  const f = fixture(); await f.initialize();
+  const staged = await f.gateway.call(f.context, 'market_stage_artifact', { filename: 'report.txt', content_type: 'text/plain', base64: Buffer.from('report').toString('base64') }) as { handle: string };
+  const read = await f.gateway.call(f.context, 'market_read_artifact', { handle: staged.handle, offset: 1, length: 3 }) as { base64: string; nextOffset: number };
+  assert.equal(Buffer.from(read.base64, 'base64').toString(), 'epo'); assert.equal(read.nextOffset, 4);
+  const uploaded = await f.gateway.call(f.context, 'market_upload_artifact', { request_key: 'upload-one', handle: staged.handle }) as { handle: string };
+  assert.equal(JSON.stringify(uploaded).includes('https:'), false); assert.notEqual(uploaded.handle, staged.handle);
+  assert.ok(f.events.indexOf('marketplace__upload_file') < f.events.indexOf('PUT'));
+  assert.ok(f.events.indexOf('PUT') < f.events.indexOf('marketplace__confirm_upload'));
+  await f.gateway.call(f.context, 'market_submit_deliverable', { request_key: 'submit-one', markdown: '# Report', artifacts: [uploaded.handle] });
+  assert.deepEqual(f.calls.at(-1)!.args.files, ['https://market.near.ai/files/synthetic/report.txt']);
+  await f.gateway.call(f.context, 'market_submit_deliverable', { request_key: 'submit-rework', markdown: '# Corrected report', artifacts: [uploaded.handle] });
+  assert.deepEqual(f.calls.at(-1)!.args.files, ['https://market.near.ai/files/synthetic/report.txt']);
+});
+
+test('foreign artifact handles, tampered bytes, unsafe artifact types and oversized staging fail closed', async () => {
+  const f = fixture(); await f.initialize();
+  f.records.set('foreign', { ...f.local(), scope: { tenantId: 'tenant-b', threadId: 'thread-b', assignmentId: 'assignment-b' } });
+  f.records.set('corrupt', { ...f.local(), bytes: Buffer.from('tampered') });
+  await assert.rejects(f.gateway.call(f.context, 'market_read_artifact', { handle: 'foreign' }), { code: 'MARKET_SCOPE' });
+  await assert.rejects(f.gateway.call(f.context, 'market_read_artifact', { handle: 'corrupt' }), { code: 'MARKET_ARTIFACT' });
+  for (const content_type of ['application/octet-stream', 'application/javascript']) {
+    await assert.rejects(f.gateway.call(f.context, 'market_stage_artifact', { filename: 'file.txt', content_type, base64: '' }), { code: 'MARKET_ARTIFACT' });
+  }
+  await assert.rejects(f.gateway.call(f.context, 'market_stage_artifact', { filename: '../escape', content_type: 'text/plain', base64: '' }), { code: 'MARKET_ARTIFACT' });
+  await assert.rejects(f.gateway.call(f.context, 'market_stage_artifact', { filename: 'big.txt', content_type: 'text/plain', base64: Buffer.alloc(128 * 1024 + 1).toString('base64') }));
+  assert.equal(f.calls.length, 0);
+});
+
+test('bounded read attachment transport verifies bytes and only returns an opaque handle', async () => {
+  const bytes = Buffer.from('buyer note');
+  const f = fixture({ files: { async put() {}, async get(url, max) { assert.equal(url, 'https://storage.example/read?signature=private'); assert.equal(max, bytes.length); return bytes; } } });
+  await f.initialize(); const a = f.local(bytes);
+  f.state.respond = async () => ({ messages: [{ body: 'Input', attachments: [{ filename: a.filename, contentType: a.contentType, byteSize: a.byteSize, sha256: a.sha256, downloadUrl: 'https://storage.example/read?signature=private' }] }] });
+  const messages = await f.gateway.call(f.context, 'market_read_messages', {}) as { messages: Array<{ attachments: Array<{ handle: string }> }> };
+  assert.equal(JSON.stringify(messages).includes('signature'), false);
+  const artifact = await f.gateway.call(f.context, 'market_read_artifact', { handle: messages.messages[0]!.attachments[0]!.handle }) as { base64: string };
+  assert.equal(Buffer.from(artifact.base64, 'base64').toString(), 'buyer note');
+});
+
+test('rework distinguishes requested changes from dispute redo and preserves terminal state', async () => {
+  const f = fixture(); await f.initialize();
+  f.rows[0]!.submittedAt = '2026-01-01T00:00:00Z';
+  assert.equal((await f.gateway.call(f.context, 'market_get_rework', {}) as { kind: string }).kind, 'changes_requested');
+  f.rows[0]!.submittedAt = null; f.rows[0]!.deliverableUrl = 'https://market.near.ai/files/previous';
+  const redo = await f.gateway.call(f.context, 'market_get_rework', {}) as { kind: string };
+  assert.equal(redo.kind, 'dispute_redo'); assert.equal(JSON.stringify(redo).includes('https:'), false);
+  f.rows[0]!.status = 'cancelled';
+  assert.equal((await f.gateway.call(f.context, 'market_get_assignment', {}) as { status: string }).status, 'cancelled');
+});
+
+test('start, progress and cancellation map to documented upstream tools with bound assignment', async () => {
+  const f = fixture(); await f.initialize();
+  await f.gateway.call(f.context, 'market_start_assignment', { request_key: 'start' });
+  await f.gateway.call(f.context, 'market_report_progress', { request_key: 'progress', message: 'Reviewing authorization', percent: 40 });
+  await f.gateway.call(f.context, 'market_cancel_assignment', { request_key: 'cancel', reason: 'Owner requested stop' });
+  assert.deepEqual(f.calls.map(c => c.name), ['marketplace__start_assignment', 'marketplace__report_progress', 'marketplace__cancel_assignment']);
+  assert.ok(f.calls.every(c => c.args.assignment_id === f.context.assignmentId));
+});
+
+test('admission, message/schema, discovery pagination and report byte limits fail without extra calls', async () => {
+  let release!: () => void; const held = new Promise<void>(resolve => { release = resolve; });
+  const f = fixture({}, { maxConcurrentOperations: 1 }); await f.initialize();
+  f.state.respond = async () => { await held; return { messages: [] }; };
+  const running = f.gateway.call(f.context, 'market_read_messages', {});
+  await assert.rejects(f.gateway.call(f.context, 'market_read_messages', {}), { code: 'MARKET_LIMIT' });
+  release(); await running;
+  await assert.rejects(f.gateway.call(f.context, 'market_send_message', { request_key: 'long', body: 'x'.repeat(4001) }), { code: 'MARKET_REQUEST' });
+  await assert.rejects(f.gateway.call(f.context, 'market_submit_deliverable', { request_key: 'long-report', markdown: 'x'.repeat(256 * 1024 + 1) }), { code: 'MARKET_LIMIT' });
+  assert.equal(f.calls.length, 1);
+  const pages = fixture({ transport: { async request(method) { return method === 'initialize' ? { protocolVersion: '2025-06-18' } : { tools: [], nextCursor: 'another' }; } } }, { maxDiscoveryPages: 1 });
+  await assert.rejects(pages.initialize(), { code: 'MARKET_LIMIT' });
+});

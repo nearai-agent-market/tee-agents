@@ -1,0 +1,47 @@
+name: checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: bash scripts/install-check-tools.sh
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - run: python3 scripts/scan-publication.py
+      - run: node node_modules/playwright-core/cli.js install --with-deps chromium
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: .tools/browsers
+      - run: node tests/browser/browser.integration.ts
+  runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: bash scripts/prepare-runtime.sh
+      - run: docker build --file deploy/runtime/Dockerfile --tag tee-agents-runtime:ci .
+      # Match the explicit UID1000 bind-mount contract on the disposable runner.
+      - run: |
+          sudo chown -R 1000:1000 "$GITHUB_WORKSPACE"
+          sudo setpriv --reuid=1000 --regid=1000 --groups="$(stat -c %g /var/run/docker.sock)" \
+            "$(command -v node)" tests/worker/coordinator.integration.ts \
+            "$(docker image inspect --format '{{.Id}}' tee-agents-runtime:ci)"
+          sudo setpriv --reuid=1000 --regid=1000 --groups="$(stat -c %g /var/run/docker.sock)" \
+            "$(command -v node)" tests/browser/browser.integration.ts \
+            "$(docker image inspect --format '{{.Id}}' tee-agents-runtime:ci)"

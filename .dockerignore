@@ -1,0 +1,14 @@
+**
+!package.json
+!package-lock.json
+!src/
+!src/browser/
+!src/browser/**
+!src/core/
+!src/core/**
+!deploy/
+!deploy/runtime/
+!deploy/runtime/**
+!.tools/
+!.tools/runtime/
+!.tools/runtime/opencode
