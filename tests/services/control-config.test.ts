@@ -50,6 +50,7 @@ test('missing policies, credential paths under agent data, overlapping roots and
     (value: ControlConfiguration) => { value.phala.apiKeyPath = '/data/packages/source/key'; },
     (value: ControlConfiguration) => { value.privateKeyPath = '/data/checkpoints/tls.key'; },
     (value: ControlConfiguration) => { value.operatorTokenPath = '/data/packages/operator-token'; },
+    (value: ControlConfiguration) => { value.inference.githubProvenanceTokenPath = '/data/packages/github-token'; },
     (value: ControlConfiguration) => { value.paths.transferStaging = '/data/checkpoints/staging'; },
     (value: ControlConfiguration) => { assert(value.backup.kind !== 's3'); value.backup.root = '/data/checkpoints'; },
     (value: ControlConfiguration) => { value.backup.rootEpoch = -1; },
@@ -61,4 +62,13 @@ test('missing policies, credential paths under agent data, overlapping roots and
   }
   assert.throws(() => validateControlConfiguration(config(), '/data/content/config.json'), { code: 'CONTROL_PATH' });
   assert.throws(() => validateControlConfiguration({ ...config(), fallback: 'allow' }, '/private/control.json'), { code: 'CONTROL_CONFIG' });
+});
+
+test('optional GitHub provenance credential requires a private canonical control path', () => {
+  const raw = config(); raw.inference.githubProvenanceTokenPath = '/private/github-provenance-token';
+  assert.equal(validateControlConfiguration(raw, '/private/control.json').inference.githubProvenanceTokenPath, '/private/github-provenance-token');
+  for (const path of ['relative-token', '/data/content/token', '/data/gateway/token', '/private/../token']) {
+    raw.inference.githubProvenanceTokenPath = path;
+    assert.throws(() => validateControlConfiguration(raw, '/private/control.json'), { code: 'CONTROL_PATH' });
+  }
 });

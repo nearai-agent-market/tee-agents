@@ -30,7 +30,7 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
     async start(path, receipt) {
       assert(receipt); assert(Object.isFrozen(receipt)); calls.receipts.push(receipt);
       calls.started.push(path); published = await readControlConfiguration(path);
-      const files = await readdir(dirname(path)); assert.equal(files.length, (published.backup.kind === 's3' ? 12 : 11) + (published.operatorTokenPath ? 1 : 0));
+      const files = await readdir(dirname(path)); assert.equal(files.length, (published.backup.kind === 's3' ? 12 : 11) + (published.operatorTokenPath ? 1 : 0) + (published.inference.githubProvenanceTokenPath ? 1 : 0));
       for (const file of files) { const metadata = await stat(join(dirname(path), file)); assert(metadata.isFile()); assert.equal(metadata.mode & 0o777, 0o600); }
       assert.equal((await readdir(join(root, 'private'))).some(name => name.startsWith('.preparing-')), false);
       return { server: createServer(), shutdownTimeoutMs: 1000, async close() { calls.closed++; } };
@@ -74,6 +74,30 @@ test('reused operator credential is rejected before private directories, identit
   await assert.rejects(startSealedControl(controlEnvironment(input), f.trusted), { code: 'OPERATOR_CONFIG' });
   assert.deepEqual(await readdir(f.root), []);
   assert.equal(f.calls.prepared, 0); assert.equal(f.calls.info, 0); assert.equal(f.calls.identity, 0); assert.equal(f.calls.started.length, 0);
+});
+
+test('GitHub provenance credential is materialized only in its private gateway file', async t => {
+  const f = await fixture(t), input = sealedControl(); input.credentials.githubProvenanceToken = 'synthetic-provenance-private-credential';
+  const env = controlEnvironment(input), control = await startSealedControl(env, f.trusted); t.after(() => control.close());
+  const config = f.config(), path = config.inference.githubProvenanceTokenPath; assert(path);
+  assert.equal(path, join(dirname(f.calls.started[0]!), 'github-provenance-token'));
+  assert.equal(await readFile(path, 'utf8'), input.credentials.githubProvenanceToken);
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  for (const name of await readdir(dirname(path))) if (name !== 'github-provenance-token') {
+    assert.equal((await readFile(join(dirname(path), name), 'utf8')).includes(input.credentials.githubProvenanceToken), false);
+  }
+  assert.equal(JSON.stringify(f.calls.receipts).includes(input.credentials.githubProvenanceToken), false);
+  assert.equal((await readFile(join(f.root, 'bootstrap-binding/binding.json'), 'utf8')).includes(input.credentials.githubProvenanceToken), false);
+  assert.deepEqual(env, { RETAINED_PUBLIC_FIELD: 'public' });
+});
+
+test('invalid GitHub provenance credential fails before any filesystem or service effects', async t => {
+  const f = await fixture(t), input = sealedControl(); input.credentials.githubProvenanceToken = 'synthetic-credential\n';
+  const env = controlEnvironment(input);
+  await assert.rejects(startSealedControl(env, f.trusted), { code: 'CONTROL_SECRET' });
+  assert.deepEqual(await readdir(f.root), []);
+  assert.equal(f.calls.prepared, 0); assert.equal(f.calls.info, 0); assert.equal(f.calls.identity, 0); assert.equal(f.calls.started.length, 0);
+  assert.deepEqual(env, { RETAINED_PUBLIC_FIELD: 'public' });
 });
 
 test('same sealed environment restarts with a fresh identity and immutable generation; changed state is refused', async t => {

@@ -4,6 +4,7 @@
 
 - An `InferencePolicy` with one exact canonical model, exact Gateway/model measured configurations, commit-pinned build provenance approvals, and finite limits. Missing approvals reject construction. Approval values must come from the trusted deployment-release process; the synthetic test policies are not deployment configuration.
 - The NEAR API credential, available only to this service.
+- Optionally, `githubProvenanceToken`, a separate trusted GitHub credential for the official SDK's provenance reads. It must contain 8–1024 printable ASCII characters without spaces or controls. Omission preserves unauthenticated public reads. The token stays in trusted callbacks, outside policy, agent configuration and request payloads; the SDK uses it only on its fixed GitHub API provenance endpoints, including approved Compose files and image attestations. It does not change approvals, verification, caching or retries. Provision it through private service configuration and never include it in logs or evidence.
 - `authorize(IncomingMessage): Promise<OperationGuard>`, validating the local capability's tenant/thread/lease generation and current authorization. The HTTP handler passes no local Authorization, routing, session or tracing headers upstream.
 - `recordEvidence(InferenceEvidence): Promise<void>`, durably recording only completion/model/policy identifiers, signer kind, byte count and usage before release. It must not log prompts or generated content.
 

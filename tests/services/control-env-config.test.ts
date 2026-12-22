@@ -43,13 +43,14 @@ test('operator access is explicitly optional and has a fixed separate private cr
 });
 
 test('operator credential cannot reuse tenant or service credentials, or an ambient credential reference', () => {
-  for (const field of ['tenant', 'phala', 'near', 'market', 's3'] as const) {
+  for (const field of ['tenant', 'phala', 'near', 'market', 'github', 's3'] as const) {
     const raw = sealedControlS3(), token = 'synthetic-shared-credential-forbidden-'.repeat(2);
     raw.credentials.operatorToken = token;
     if (field === 'tenant') raw.documents.tenants.tenants[0]!.token = token;
     else if (field === 'phala') raw.credentials.phalaApiKey = token;
     else if (field === 'near') raw.credentials.nearApiKey = token;
     else if (field === 'market') raw.credentials.marketToken = token;
+    else if (field === 'github') raw.credentials.githubProvenanceToken = token;
     else raw.credentials.backupS3!.AWS_SECRET_ACCESS_KEY = token;
     assert.throws(() => validateSealedControlConfiguration(raw), { code: 'OPERATOR_CONFIG' });
   }
@@ -57,6 +58,22 @@ test('operator credential cannot reuse tenant or service credentials, or an ambi
     const raw = sealedControl(); raw.credentials.operatorToken = token;
     assert.throws(() => validateSealedControlConfiguration(raw), { code: 'OPERATOR_CONFIG' });
   }
+});
+
+test('GitHub provenance authentication remains an optional separate trusted credential', () => {
+  const raw = sealedControl(); raw.credentials.githubProvenanceToken = 'synthetic-provenance-credential-only';
+  const value = validateSealedControlConfiguration(raw);
+  const config = controlConfiguration(value, `${CONTROL_STATE_PATH}/private/generation`, { certificatePath: `${CONTROL_STATE_PATH}/tls/cert.pem`, keyPath: `${CONTROL_STATE_PATH}/tls/key.pem` });
+  assert.equal(config.inference.githubProvenanceTokenPath, `${CONTROL_STATE_PATH}/private/generation/github-provenance-token`);
+  assert.equal(JSON.stringify(config).includes(raw.credentials.githubProvenanceToken), false);
+  assert.equal(JSON.stringify(value.documents).includes(raw.credentials.githubProvenanceToken), false);
+  assert.equal(Object.hasOwn(controlConfiguration(sealedControl(), `${CONTROL_STATE_PATH}/private/old`, { certificatePath: `${CONTROL_STATE_PATH}/tls/cert.pem`, keyPath: `${CONTROL_STATE_PATH}/tls/key.pem` }).inference, 'githubProvenanceTokenPath'), false);
+  for (const token of ['', 'short', 'x'.repeat(1025), 'x'.repeat(8) + '\n', 'x'.repeat(8) + ' ', 'x'.repeat(8) + '\u007f', 'é'.repeat(8)]) {
+    raw.credentials.githubProvenanceToken = token;
+    assert.throws(() => validateSealedControlConfiguration(raw), { code: 'CONTROL_SECRET' });
+  }
+  Object.assign(raw.credentials, { githubProvenanceToken: null });
+  assert.throws(() => validateSealedControlConfiguration(raw), { code: 'CONTROL_SECRET' });
 });
 
 test('explicit S3 control configuration fixes the private credentials file and preserves KMS epochs', () => {

@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createHash } from 'node:crypto';
 import { getSdkError, type ComposeManagerAction, type MeasuredDeployment } from '@nearai/inference-sdk/node';
-import { nearClientOptions, NEAR_CHAT_ENDPOINT } from '../../src/inference/near-client.ts';
+import { createNearClientFactory, nearClientOptions, NEAR_CHAT_ENDPOINT } from '../../src/inference/near-client.ts';
+import { createNearInferenceService } from '../../src/inference/index.ts';
 import { matchDeployment, validatePolicy } from '../../src/inference/policy.ts';
 import type { ComposeManagerConfiguration } from '../../src/inference/types.ts';
-import { policy } from './fixtures.ts';
+import { guard, policy } from './fixtures.ts';
 
 test('missing approval, provenance and resource limits fail closed', () => {
   for (const invalid of [{}, { ...policy(), gatewayDeployments: [] }, { ...policy(), modelDeployments: [] }, { ...policy(), limits: {} }]) assert.throws(() => validatePolicy(invalid), { code: 'INFERENCE_POLICY' });
@@ -39,6 +41,50 @@ test('official SDK options cannot disable the required protection gates', async 
   // Both callbacks reject unapproved deployment/model before any provenance I/O.
   await assert.rejects(async () => options.gatewayVerification!.verifiers!.deployment!({ appCompose: '{}', runtimeMeasurements: {} }), { code: 'INFERENCE_POLICY' });
   await assert.rejects(async () => options.deploymentPolicy!({ model: 'synthetic/not-approved', deployment: { appCompose: '{}', runtimeMeasurements: {} } }), { code: 'INFERENCE_MODEL' });
+});
+
+test('optional GitHub provenance token is validated before construction and kept outside policy and inference options', t => {
+  const p = policy(), original = JSON.stringify(p), key = 'synthetic-near-account-key';
+  const fetch = t.mock.method(globalThis, 'fetch', async () => { throw new Error('No construction I/O is allowed'); });
+  for (const token of [undefined, 'a'.repeat(8), 'b'.repeat(1024)]) {
+    const options = nearClientOptions(p, key, token);
+    assert.equal(options.apiKey, key); assert.equal(options.maxRetries, 0); assert.equal(options.attestationCacheTimeToLiveMs, 0);
+    assert.equal(options.baseUrl, 'https://cloud-api.near.ai/v1/'); assert.equal(options.e2eeVersion, 4);
+    if (token) assert(!JSON.stringify(options).includes(token));
+    assert.equal(typeof createNearClientFactory(p, key, token), 'function');
+    const service = createNearInferenceService({ policy: p, apiKey: key, ...(token === undefined ? {} : { githubProvenanceToken: token }), authorize: async () => guard(), recordEvidence: async () => {} });
+    service.gateway.close();
+  }
+  for (const invalid of ['', 'short', 'x'.repeat(1025), ' leading-space', 'trailing-space ', 'interior space', 'tab\tvalue', 'newline\nvalue', 'return\rvalue', 'control\u0000value', 'delete\u007fvalue', 'unicode-é-value', null, 123, {}]) {
+    const token = invalid as unknown as string;
+    assert.throws(() => nearClientOptions(p, key, token), { code: 'INFERENCE_POLICY' });
+    assert.throws(() => createNearClientFactory(p, key, token), { code: 'INFERENCE_POLICY' });
+    assert.throws(() => createNearInferenceService({ policy: p, apiKey: key, githubProvenanceToken: token, authorize: async () => guard(), recordEvidence: async () => {} }), { code: 'INFERENCE_POLICY' });
+  }
+  assert.equal(JSON.stringify(p), original); assert.equal(fetch.mock.callCount(), 0);
+});
+
+test('official image provenance helper receives optional GitHub authorization only at its fixed public endpoint', async t => {
+  const p = policy(), approval = p.gatewayDeployments[0]!, digest = 'a'.repeat(64), key = 'synthetic-near-account-key';
+  approval.appCompose = JSON.stringify({ docker_compose_file: `services:\n  gateway:\n    image: example.invalid/gateway@sha256:${digest}\n` });
+  const measured = { appCompose: approval.appCompose, runtimeMeasurements: { ...approval.measurements } };
+  let expectedToken: string | undefined, calls = 0;
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
+    calls++;
+    assert.equal(String(input), `https://api.github.com/repos/synthetic/gateway/attestations/sha256%3A${digest}?per_page=100`);
+    const headers = new Headers(init?.headers);
+    assert.equal(headers.get('authorization'), expectedToken === undefined ? null : `Bearer ${expectedToken}`);
+    assert.equal(headers.get('accept'), 'application/vnd.github+json'); assert.equal(init?.redirect, 'error');
+    assert(!JSON.stringify([...headers]).includes(key));
+    return new Response(null, { status: 503 });
+  });
+  for (const token of [undefined, 'synthetic-github-provenance-token']) {
+    expectedToken = token; const options = nearClientOptions(p, key, token);
+    await assert.rejects(async () => options.gatewayVerification!.verifiers!.deployment!(measured), error => {
+      assert.equal(getSdkError(error)?.failure.code, 'provenance.image_request_failed'); return true;
+    });
+  }
+  assert.equal(calls, 2);
 });
 
 function managerFixture() {
@@ -160,4 +206,29 @@ test('approved dynamic scope still uses the official pinned-file digest and prov
     return true;
   });
   assert.deepEqual(requests, [`https://api.github.com/repos/${configuration.repository}/contents/${configuration.file}?ref=${configuration.commit}`]);
+});
+
+test('official Compose Manager helper carries optional GitHub token through pinned-file and image provenance reads', async t => {
+  const { p, measured, configuration, up } = managerFixture(), key = 'synthetic-near-account-key';
+  const digest = 'a'.repeat(64), compose = `services:\n  model:\n    image: example.invalid/model@sha256:${digest}\n`;
+  configuration.services = ['model']; up.services = ['model'];
+  configuration.fileSha256 = createHash('sha256').update(compose).digest('hex'); up.file_sha256 = configuration.fileSha256;
+  const fileUrl = `https://api.github.com/repos/${configuration.repository}/contents/${configuration.file}?ref=${configuration.commit}`;
+  const imageUrl = `https://api.github.com/repos/synthetic/model/attestations/sha256%3A${digest}?per_page=100`;
+  let expectedToken: string | undefined; const requests: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input); requests.push(url);
+    assert([fileUrl, imageUrl].includes(url)); assert.equal(init?.redirect, 'error');
+    const headers = new Headers(init?.headers);
+    assert.equal(headers.get('authorization'), expectedToken === undefined ? null : `Bearer ${expectedToken}`);
+    assert(!JSON.stringify([...headers]).includes(key));
+    return url === fileUrl ? new Response(compose) : new Response(null, { status: 503 });
+  });
+  for (const token of [undefined, 'synthetic-github-provenance-token']) {
+    expectedToken = token; const options = nearClientOptions(p, key, token);
+    await assert.rejects(async () => options.deploymentPolicy!({ model: p.model, deployment: measured }), error => {
+      assert.equal(getSdkError(error)?.failure.code, 'provenance.image_request_failed'); return true;
+    });
+  }
+  assert.deepEqual(requests, [fileUrl, imageUrl, fileUrl, imageUrl]);
 });

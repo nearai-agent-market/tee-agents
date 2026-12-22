@@ -50,10 +50,15 @@ export async function startControl(configPath: string, receipt?: ControlBootstra
   const bootstrapReceipt = receipt === undefined ? undefined : validateControlBootstrapReceipt(receipt);
   process.umask(0o077);
   const config = await readControlConfiguration(configPath);
-  const [certificate, key, ca, tenantFile, releaseFile, phalaTemplate, workerTemplateFile, inferencePolicyFile, assignmentFile, phalaKey, nearKey, marketToken] = await Promise.all([
+  const [certificate, key, ca, tenantFile, releaseFile, phalaTemplate, workerTemplateFile, inferencePolicyFile, assignmentFile, phalaKey, nearKey, marketToken, githubProvenanceToken] = await Promise.all([
     readPrivateFile(config.certificatePath, 128 * 1024), readPrivateFile(config.privateKeyPath, 64 * 1024), readPrivateFile(config.readiness.caPath, 128 * 1024),
     readPrivateJson(config.tenantCredentialsPath), readPrivateJson(config.releasePath), readPrivateJson(config.phala.templatePath), readPrivateJson(config.bootstrap.templatePath),
     readPrivateJson(config.inference.policyPath), readPrivateJson(config.market.policyPath), secret(config.phala.apiKeyPath), secret(config.inference.apiKeyPath), secret(config.market.tokenPath),
+    config.inference.githubProvenanceTokenPath === undefined ? undefined : readPrivateFile(config.inference.githubProvenanceTokenPath, 1024).then(bytes => {
+      const token = bytes.toString('utf8');
+      invariant(/^[\x21-\x7e]{8,1024}$/.test(token), 'CONTROL_SECRET', 'A bounded literal GitHub provenance credential is required.');
+      return token;
+    }),
   ]);
   const backupEnvironment = config.backup.kind === 's3' ? await readPrivateJson(config.backup.credentialsPath) as unknown as S3BackupEnvironment : undefined;
   const backupRepository = config.backup.kind === 's3'
@@ -67,6 +72,7 @@ export async function startControl(configPath: string, receipt?: ControlBootstra
   const auth = new TenantAuthenticator(tenantFile.tenants as { tenantId: string; token: string }[]);
   const operatorAuth = config.operatorTokenPath === undefined ? undefined : new OperatorAuthenticator(await secret(config.operatorTokenPath), [
     ...(tenantFile.tenants as { token: string }[]).map(entry => entry.token), phalaKey, nearKey, marketToken,
+    ...(githubProvenanceToken === undefined ? [] : [githubProvenanceToken]),
     ...Object.values(backupEnvironment ?? {}).filter((value): value is string => typeof value === 'string'),
   ]);
   invariant(Object.keys(assignmentFile).length === 1 && Array.isArray(assignmentFile.assignments), 'MARKET_POLICY', 'Assignment policy file requires an explicit assignments list.');
@@ -103,7 +109,7 @@ export async function startControl(configPath: string, receipt?: ControlBootstra
     }
     const admitted = (request: IncomingMessage, purpose: 'inference' | 'market') => admitGatewayCapability({ store, signal: lifetime.signal, token: capability(request), purpose, authorizeAssignment: scope => { assignments.allowedTools(scope); } });
     const inferenceContext = new AsyncLocalStorage<Lease>();
-    inference = createNearInferenceService({ apiKey: nearKey, policy: inferencePolicy, authorize: async request => admitted(request, 'inference').guard,
+    inference = createNearInferenceService({ apiKey: nearKey, policy: inferencePolicy, ...(githubProvenanceToken === undefined ? {} : { githubProvenanceToken }), authorize: async request => admitted(request, 'inference').guard,
       recordEvidence: async evidence => {
         const lease = inferenceContext.getStore(); invariant(lease, 'GATEWAY_SCOPE', 'Inference evidence requires its admitted thread.');
         active(lease); await durable.recordEvidence({ tenantId: lease.tenantId, threadId: lease.threadId }, evidence);

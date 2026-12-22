@@ -34,7 +34,7 @@ export interface ControlConfiguration {
   bootstrap: { templatePath: string; pinnedKmsSigningKey: string; keyEvidence: 'timestamp-v1' | 'legacy-pinned-root'; timeoutMs: number };
   pool: PoolConfig;
   backup: ControlBackupConfiguration;
-  inference: { apiKeyPath: string; policyPath: string };
+  inference: { apiKeyPath: string; policyPath: string; githubProvenanceTokenPath?: string };
   market: { tokenPath: string; policyPath: string; limits: MarketLimits; uploadOrigins: string[]; downloadOrigins: string[] };
   limits: { contentBytes: number; gatewayRecordBytes: number; gatewayThreadBytes: number; checkpoint: CheckpointLimits };
   schedulerIntervalMs: number;
@@ -62,7 +62,7 @@ export function validateControlConfiguration(raw: unknown, configPath: string): 
   invariant(raw.backup && typeof raw.backup === 'object' && !Array.isArray(raw.backup), 'CONTROL_CONFIG', 'Explicit backup configuration is required.');
   if ('kind' in raw.backup && raw.backup.kind === 's3') fields(raw.backup, [...backupFields, 'kind', 'credentialsPath', 'endpoint', 'bucket', 'prefix', 'region', 'pageSize', 'maxPages', 'maxEntries']);
   else { fields(raw.backup, [...backupFields, 'root', 'mountPoint'], ['kind']); invariant(raw.backup.kind === undefined || raw.backup.kind === 'directory', 'CONTROL_CONFIG', 'Unsupported backup backend.'); }
-  fields(raw.inference, ['apiKeyPath', 'policyPath']);
+  fields(raw.inference, ['apiKeyPath', 'policyPath'], ['githubProvenanceTokenPath']);
   fields(raw.market, ['tokenPath', 'policyPath', 'limits', 'uploadOrigins', 'downloadOrigins']);
   fields(raw.market.limits, ['maxArtifactBytes', 'maxReportBytes', 'operationTimeoutMs', 'maxConcurrentOperations', 'maxDiscoveryPages']);
   fields(raw.limits, ['contentBytes', 'gatewayRecordBytes', 'gatewayThreadBytes', 'checkpoint']);
@@ -70,7 +70,7 @@ export function validateControlConfiguration(raw: unknown, configPath: string): 
   const config = structuredClone(raw) as unknown as ControlConfiguration;
   const roots = [...Object.values(config.paths), ...(config.backup.kind === 's3' ? [] : [config.backup.root])].map(canonicalPath);
   invariant(roots.every((value, index) => roots.slice(index + 1).every(other => !contains(value, other) && !contains(other, value))), 'CONTROL_PATH', 'State, packages, checkpoints, journals and backup require separate roots.');
-  const protectedPaths = [configPath, config.certificatePath, config.privateKeyPath, config.tenantCredentialsPath, config.releasePath, config.readiness.caPath, config.phala.apiKeyPath, config.phala.templatePath, config.bootstrap.templatePath, config.inference.apiKeyPath, config.inference.policyPath, config.market.tokenPath, config.market.policyPath, config.backup.binary, ...(config.operatorTokenPath === undefined ? [] : [config.operatorTokenPath]), ...(config.backup.kind === 's3' ? [config.backup.credentialsPath] : [])].map(canonicalPath);
+  const protectedPaths = [configPath, config.certificatePath, config.privateKeyPath, config.tenantCredentialsPath, config.releasePath, config.readiness.caPath, config.phala.apiKeyPath, config.phala.templatePath, config.bootstrap.templatePath, config.inference.apiKeyPath, config.inference.policyPath, config.market.tokenPath, config.market.policyPath, config.backup.binary, ...(config.operatorTokenPath === undefined ? [] : [config.operatorTokenPath]), ...(config.inference.githubProvenanceTokenPath === undefined ? [] : [config.inference.githubProvenanceTokenPath]), ...(config.backup.kind === 's3' ? [config.backup.credentialsPath] : [])].map(canonicalPath);
   invariant(protectedPaths.every(value => roots.every(root => !contains(root, value))), 'CONTROL_PATH', 'Credentials, configuration and executables cannot live in mutable data roots.');
   if (config.backup.kind === 's3') {
     // Constructor validation is pure; no SDK client, network or credentials lookup.

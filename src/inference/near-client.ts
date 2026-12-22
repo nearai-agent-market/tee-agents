@@ -9,8 +9,9 @@ import type { DeploymentApproval, InferenceClientFactory, InferencePolicy } from
 
 export const NEAR_CHAT_ENDPOINT = 'https://cloud-api.near.ai/v1/chat/completions';
 
-async function approveDeployment(approvals: DeploymentApproval[], measured: MeasuredDeployment): Promise<void> {
+async function approveDeployment(approvals: DeploymentApproval[], measured: MeasuredDeployment, githubProvenanceToken?: string): Promise<void> {
   const { provenance: p } = matchDeployment(approvals, measured);
+  const access = githubProvenanceToken === undefined ? {} : { githubToken: githubProvenanceToken };
   if (p.kind === 'compose-manager') {
     requireInference(p.composeManagerImagePolicy && p.configuration, 'INFERENCE_POLICY');
     await verifyComposeManagerDeploymentImageProvenance({
@@ -19,16 +20,18 @@ async function approveDeployment(approvals: DeploymentApproval[], measured: Meas
       composeManagerImagePolicy: p.composeManagerImagePolicy,
       composeRepository: p.configuration.repository,
       composeFile: p.configuration.file,
+      ...access,
     });
   } else {
-    await verifyDeploymentImageProvenance({ appCompose: measured.appCompose, imagePolicies: p.imagePolicies });
+    await verifyDeploymentImageProvenance({ appCompose: measured.appCompose, imagePolicies: p.imagePolicies, ...access });
   }
 }
 
 /** Fixed SDK options. No caller-supplied transport, verifier, URL or weak mode. */
-export function nearClientOptions(input: InferencePolicy, apiKey: string): InferenceClientOptions {
+export function nearClientOptions(input: InferencePolicy, apiKey: string, githubProvenanceToken?: string): InferenceClientOptions {
   const policy = validatePolicy(input);
   requireInference(typeof apiKey === 'string' && apiKey.trim().length > 0 && !/[\r\n]/.test(apiKey), 'INFERENCE_POLICY');
+  requireInference(githubProvenanceToken === undefined || typeof githubProvenanceToken === 'string' && /^[\x21-\x7e]{8,1024}$/.test(githubProvenanceToken), 'INFERENCE_POLICY');
   return {
     baseUrl: 'https://cloud-api.near.ai/v1/', apiKey,
     e2ee: true, e2eeVersion: 4, signingAlgo: 'ed25519', ohttp: false,
@@ -37,18 +40,18 @@ export function nearClientOptions(input: InferencePolicy, apiKey: string): Infer
     gatewayVerification: {
       includeSpkiFingerprint: true,
       policy: { acceptedTcbStatuses: ['UpToDate'] },
-      verifiers: { deployment: measured => approveDeployment(policy.gatewayDeployments, measured) },
+      verifiers: { deployment: measured => approveDeployment(policy.gatewayDeployments, measured, githubProvenanceToken) },
     },
     modelVerification: { policy: { acceptedTcbStatuses: ['UpToDate'], gpuEvidence: 'required' } },
     deploymentPolicy: async ({ model, deployment }) => {
       requireInference(model === policy.model, 'INFERENCE_MODEL');
-      await approveDeployment(policy.modelDeployments, deployment);
+      await approveDeployment(policy.modelDeployments, deployment, githubProvenanceToken);
     },
   };
 }
 
-export function createNearClientFactory(input: InferencePolicy, apiKey: string): InferenceClientFactory {
-  const options = nearClientOptions(input, apiKey);
+export function createNearClientFactory(input: InferencePolicy, apiKey: string, githubProvenanceToken?: string): InferenceClientFactory {
+  const options = nearClientOptions(input, apiKey, githubProvenanceToken);
   return () => {
     // One instance per admitted request: response records are never shared.
     const sdk = new InferenceClient(options);

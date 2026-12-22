@@ -50,7 +50,7 @@ export interface SealedControlConfiguration {
     inferencePolicy: InferencePolicy;
     marketPolicy: { assignments: AssignmentAuthorization[] };
   };
-  credentials: { phalaApiKey: string; nearApiKey: string; marketToken: string; operatorToken?: string; backupS3?: S3BackupEnvironment };
+  credentials: { phalaApiKey: string; nearApiKey: string; marketToken: string; githubProvenanceToken?: string; operatorToken?: string; backupS3?: S3BackupEnvironment };
 }
 function fields(raw: unknown, names: readonly string[]): asserts raw is Record<string, unknown> {
   invariant(raw && typeof raw === 'object' && !Array.isArray(raw) && names.every(key => Object.hasOwn(raw, key)) && Object.keys(raw).every(key => names.includes(key)), 'CONTROL_BOOTSTRAP', 'Sealed control configuration has missing or unknown fields.');
@@ -69,7 +69,8 @@ export function controlConfiguration(value: SealedControlConfiguration, privateD
     bootstrap: { ...value.settings.bootstrap, templatePath: file('worker-template.json') },
     backup: value.settings.backup.kind === 's3' ? { ...value.settings.backup, credentialsPath: file('backup-s3.json'), binary: '/usr/local/bin/restic' }
       : { ...value.settings.backup, root: join(CONTROL_BACKUP_MOUNT, 'repositories'), mountPoint: CONTROL_BACKUP_MOUNT, binary: '/usr/local/bin/restic' },
-    inference: { apiKeyPath: file('near-token'), policyPath: file('inference-policy.json') },
+    inference: { apiKeyPath: file('near-token'), policyPath: file('inference-policy.json'),
+      ...(value.credentials.githubProvenanceToken === undefined ? {} : { githubProvenanceTokenPath: file('github-provenance-token') }) },
     market: { ...value.settings.market, tokenPath: file('market-token'), policyPath: file('assignments.json') },
   }, file('control.json'));
 }
@@ -85,8 +86,9 @@ export function validateSealedControlConfiguration(raw: unknown): SealedControlC
   invariant(backup && typeof backup === 'object' && !Array.isArray(backup), 'CONTROL_BOOTSTRAP', 'Explicit backup configuration is required.');
   const s3 = 'kind' in backup && backup.kind === 's3';
   invariant(raw.credentials && typeof raw.credentials === 'object' && !Array.isArray(raw.credentials), 'CONTROL_BOOTSTRAP', 'Explicit trusted credentials are required.');
-  fields(raw.credentials, ['phalaApiKey', 'nearApiKey', 'marketToken', ...(s3 ? ['backupS3'] : []), ...(Object.hasOwn(raw.credentials, 'operatorToken') ? ['operatorToken'] : [])]);
+  fields(raw.credentials, ['phalaApiKey', 'nearApiKey', 'marketToken', ...(s3 ? ['backupS3'] : []), ...(Object.hasOwn(raw.credentials, 'operatorToken') ? ['operatorToken'] : []), ...(Object.hasOwn(raw.credentials, 'githubProvenanceToken') ? ['githubProvenanceToken'] : [])]);
   for (const key of ['phalaApiKey', 'nearApiKey', 'marketToken']) { const secret = raw.credentials[key]; invariant(typeof secret === 'string' && secret.length >= 8 && Buffer.byteLength(secret) <= 64 * 1024 && secret.trim() === secret && !/[\x00-\x20\x7f]/.test(secret), 'CONTROL_SECRET', 'A bounded literal credential is required.'); }
+  if (Object.hasOwn(raw.credentials, 'githubProvenanceToken')) invariant(typeof raw.credentials.githubProvenanceToken === 'string' && /^[\x21-\x7e]{8,1024}$/.test(raw.credentials.githubProvenanceToken), 'CONTROL_SECRET', 'A bounded literal GitHub provenance credential is required.');
   const value = structuredClone(raw) as unknown as SealedControlConfiguration;
   // Extra generated-path fields must not be hidden by materialization overrides.
   fields(value.settings.readiness, ['verifierOrigin', 'evidenceTimeoutMs', 'healthTimeoutMs', 'readyLifetimeMs']);
@@ -110,6 +112,7 @@ export function validateSealedControlConfiguration(raw: unknown): SealedControlC
   new TenantAuthenticator(value.documents.tenants.tenants);
   if (Object.hasOwn(value.credentials, 'operatorToken')) new OperatorAuthenticator(value.credentials.operatorToken!, [
     ...value.documents.tenants.tenants.map(tenant => tenant.token), value.credentials.phalaApiKey, value.credentials.nearApiKey, value.credentials.marketToken,
+    ...(value.credentials.githubProvenanceToken === undefined ? [] : [value.credentials.githubProvenanceToken]),
     ...Object.values(value.credentials.backupS3 ?? {}),
   ]);
   fields(value.documents.marketPolicy, ['assignments']);

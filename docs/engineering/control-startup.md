@@ -4,6 +4,8 @@
 
 All configuration and credential files must be canonical absolute paths to private regular files (mode 0600, no links). They must be outside every mutable data root. The executable accepts only a configuration **path** in argv. Do not pass account credentials in command arguments, agent bundles, Compose, evidence, or logs. The deployment must mount `/var/run/dstack.sock`, the pinned restic binary, these private files, primary storage and the independent backup filesystem into the trusted control service. Agents receive none of those mounts.
 
+For authenticated GitHub provenance reads, optionally set `inference.githubProvenanceTokenPath` to a separate private credential file, or supply sealed `credentials.githubProvenanceToken`. The sealed startup fixes its filename to `github-provenance-token`. The literal file must contain 8–1024 printable ASCII characters without spaces, controls or a trailing newline; validation precedes startup effects. Use a credential with only the access needed to read the approved provenance repositories. It is passed only to the official NEAR SDK's fixed GitHub provenance endpoints, never to an agent or inference request. Omission retains unauthenticated public reads and their lower GitHub quota. No provenance or receipt checks are disabled.
+
 This structural example deliberately contains invalid approval placeholders. It is not a reviewed release or a usable deployment configuration:
 
 ```json

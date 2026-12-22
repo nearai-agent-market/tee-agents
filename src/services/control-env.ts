@@ -101,6 +101,7 @@ export async function startSealedControl(environment: NodeJS.ProcessEnv, trusted
       'phala-token': value.credentials.phalaApiKey, 'near-token': value.credentials.nearApiKey, 'market-token': value.credentials.marketToken,
       'root-ca.pem': identity.ca, 'control.json': JSON.stringify(config),
       ...(value.credentials.operatorToken === undefined ? {} : { 'operator-token': value.credentials.operatorToken }),
+      ...(value.credentials.githubProvenanceToken === undefined ? {} : { 'github-provenance-token': value.credentials.githubProvenanceToken }),
       ...(value.settings.backup.kind === 's3' ? { 'backup-s3.json': JSON.stringify(value.credentials.backupS3) } : {}),
     };
     // This directory is never overwritten or shared with agents. Incomplete generations stay unavailable.
