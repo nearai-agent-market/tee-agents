@@ -44,7 +44,16 @@ strict finish-reason validation. Two earlier independent probes failed closed
 on that format difference; their uncertain records were retained and their
 requests were not replayed. See the [compatibility contract](../../src/inference/README.md).
 
-The policy digest was
+At 21:24 UTC, a separate public synthetic request also passed with automatic
+tool selection and strict default finish-reason validation. Its verified
+response contained the expected no-op call and exact argument, with 51
+completion tokens, 418 total tokens and 724 response bytes. No tool executed.
+This establishes automatic-tool response compatibility for this request;
+it does not establish a complete OpenCode session. This distinct test policy
+had digest
+`987f1faa711411113399f06907294ee59fe8db53e0eefef776c78c965f55d17d`.
+
+The earlier forced-tool policy digest was
 `b079ecbe591537da6236ee4b35bb57cf33b06d3eef1cc0f2e7237d866f983985`.
 It was a public-fixture test policy, not production approval for private source.
 The authenticated Compose Manager action does not independently enumerate the
@@ -68,6 +77,14 @@ with an ephemeral test password. This establishes cloud-backend interoperability
 it does not establish dstack key continuity, confidential execution of that
 restic process or agent session recovery.
 The temporary storage CVM was independently confirmed absent at 20:49 UTC.
+
+Two later storage preflights did not reach readiness: the guest reported a
+completed boot while the management API remained `processing` with
+`in_progress: true`. On the second attempt, Phala's supported instance metadata
+refresh filled a missing instance ID using its gateway-verified result, but
+did not clear the pending operation. Neither attempt received sealed storage
+credentials. Both CVMs were deleted and independently confirmed absent; these
+attempts provide no warm-pool or session-recovery evidence.
 
 The storage endpoint uses gateway-terminated HTTPS. Its operational receipt
 does **not** claim attested TLS to the storage process. Runtime state must be
