@@ -82,6 +82,8 @@ Transient failures use exponential backoff with half-to-full jitter and explicit
 
 The pool deletes only `destroy_pending` workers with a current committed-checkpoint suspension authorization, terminal-deletion tombstone, or explicit unused-worker retirement authorization. The latter is bound to the exact creation request and release, and is invalid for any previously assigned worker. Quarantine, an expired lease, idle time, or a stale checkpoint alone does not authorize destruction. The production checkpoint transaction also requires its independent backup receipt. A successful provider delete must confirm the CVM no longer exists before the inventory releases capacity.
 
+Lease expiry also does not authorize continuing from an absent or older checkpoint when the thread has unsaved state. Fresh allocation fails with `CHECKPOINT_RECOVERY_REQUIRED` while `needsCheckpoint` is set; the quarantined worker and interrupted message remain preserved for a separately implemented recovery path. Clean expired sessions may allocate a fresh worker using their committed checkpoint, without replaying completed messages.
+
 Alert on unknown coverage, stuck provisioning, quarantine growth, exhausted retries, pending deletion, ready reserve depletion, and unexpected provider identity reuse. Tick results expose live/ready/pending/quarantined counts, capacity status, and bounded non-sensitive operation codes. Keep per-session source, prompts, credentials, and verifier evidence blobs out of these operational events.
 
 ## Verification

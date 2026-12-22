@@ -174,6 +174,51 @@ test('failed save preserves worker and admission barrier', t => {
   assert.throws(() => f.store.recordWorkerDestroyed(lease.workerId), /leased worker/);
 });
 
+for (const hasOlderCheckpoint of [false, true]) {
+  test(`expired dirty session cannot allocate from ${hasOlderCheckpoint ? 'an older checkpoint' : 'an absent checkpoint'}`, t => {
+    const f = fixture(t); f.worker('worker-dirty'); f.worker('worker-unused');
+    const lease = f.store.allocate(f.scope, 1000);
+    const older = hasOlderCheckpoint ? checkpoint(lease) : undefined;
+    if (older) { f.store.beginCheckpoint(lease); f.store.commitCheckpoint(lease, older); }
+    const message = f.store.acceptMessage(f.scope, 'dirty-turn', version.packageDigest, 'dirty-content');
+    assert.equal(f.store.nextMessage(lease)?.id, message.id);
+    f.store.finishTurn(lease, message.id, 'interrupted');
+    f.store.beginCheckpoint(lease); f.store.checkpointFailed(lease);
+    f.advance(1001); f.store.expireLeases(); f.reopen();
+    const interrupted = f.store.getThread(f.scope);
+    assert.equal(interrupted.status, 'interrupted'); assert.equal(interrupted.workerId, null);
+    assert.equal(interrupted.needsCheckpoint, true); assert.equal(interrupted.activeOperations, 0);
+    assert.equal(f.store.latestCheckpoint(f.scope)?.id, older?.id);
+    assert.throws(() => f.store.allocate(f.scope), { code: 'CHECKPOINT_RECOVERY_REQUIRED' });
+    assert.equal(f.store.currentLease(f.scope), undefined);
+    assert.equal(f.store.getThread(f.scope).generation, lease.generation);
+    assert.equal(f.store.workerStatus('worker-unused'), 'ready');
+    assert.equal(f.store.workerStatus(lease.workerId), 'quarantined');
+    assert.equal(f.store.messageRequest(f.scope, 'dirty-turn')?.status, 'interrupted');
+    assert.equal(f.store.workerEnrollment(lease.workerId).lease.generation, lease.generation);
+    f.reopen(); assert.throws(() => f.store.allocate(f.scope), { code: 'CHECKPOINT_RECOVERY_REQUIRED' });
+  });
+}
+
+test('clean expired continuation restores the committed checkpoint without replaying completed work', t => {
+  const f = fixture(t); f.worker('worker-clean'); f.worker('worker-next');
+  const lease = f.store.allocate(f.scope, 1000);
+  const completed = f.store.acceptMessage(f.scope, 'completed-turn', version.packageDigest, 'completed-content');
+  assert.equal(f.store.nextMessage(lease)?.id, completed.id);
+  f.store.recordOutput(lease, completed.id, 'durable-output'); f.store.finishTurn(lease, completed.id, 'completed');
+  const saved = checkpoint(lease); f.store.beginCheckpoint(lease); f.store.commitCheckpoint(lease, saved);
+  const canonical = f.store.latestCheckpoint(f.scope)!;
+  const pending = f.store.acceptMessage(f.scope, 'next-turn', version.packageDigest, 'next-content');
+  f.advance(1001); f.reopen();
+  assert.equal(f.store.getThread(f.scope).status, 'interrupted'); assert.equal(f.store.getThread(f.scope).needsCheckpoint, false);
+  const next = f.store.allocate(f.scope);
+  assert.notEqual(next.workerId, lease.workerId); assert.equal(next.generation, lease.generation + 1);
+  assert.deepEqual(f.store.enrollmentCheckpoint(next), canonical);
+  assert.equal(f.store.messageRequest(f.scope, 'completed-turn')?.status, 'completed');
+  assert.equal(f.store.nextMessage(next)?.id, pending.id);
+  assert.equal(f.store.workerStatus(lease.workerId), 'quarantined');
+});
+
 test('first checkpoint diagnostic survives quarantine, duplicate reports and database reopen', t => {
   const f = fixture(t); f.worker('diagnostic-worker'); const lease = f.store.allocate(f.scope);
   assert.equal(f.store.checkpointFailure(lease), undefined);

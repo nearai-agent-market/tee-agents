@@ -119,7 +119,7 @@ test('backup failure keeps the completed turn unacknowledged and never destroys 
   assert.equal(f.events.some(event => event.startsWith('destroy:')), false);
 });
 
-test('reopened control metadata never replays an inflight message; queued work waits for fencing', async t => {
+test('reopened control metadata preserves uncertain state and queued work after lease expiry', async t => {
   const f = await fixture(t); f.worker('worker-a'); f.worker('worker-b');
   const first = await f.persist('request-one', 'uncertain');
   const old = f.store.allocate(f.scope, 1000); assert.equal(f.store.nextMessage(old)!.id, first.id);
@@ -127,10 +127,15 @@ test('reopened control metadata never replays an inflight message; queued work w
   const runner = f.runner();
   await assert.rejects(runner.dispatch(f.scope), { code: 'RECOVERY_REQUIRED' });
   assert.equal(f.contexts.length, 0);
-  f.advance(1001); await runner.dispatch(f.scope);
-  assert.deepEqual(f.turns.map(turn => turn.text), ['queued']);
-  assert.deepEqual(f.store.messages(f.scope).map(message => message.status), ['interrupted', 'completed']);
+  f.advance(1001); f.store.expireLeases();
+  await assert.rejects(runner.dispatch(f.scope), { code: 'CHECKPOINT_RECOVERY_REQUIRED' });
+  assert.deepEqual(f.turns, []); assert.equal(f.contexts.length, 0);
+  assert.deepEqual(f.store.messages(f.scope).map(message => message.status), ['interrupted', 'accepted']);
+  assert.equal(f.store.getThread(f.scope).generation, old.generation);
+  assert.equal(f.store.getThread(f.scope).needsCheckpoint, true);
   assert.equal(f.store.workerStatus('worker-a'), 'quarantined');
+  assert.equal(f.store.workerStatus('worker-b'), 'ready');
+  assert.equal(f.events.some(event => event.startsWith('destroy:')), false);
 });
 
 test('lease revocation during a turn fences output, checkpoint commit and automatic deletion', async t => {

@@ -182,6 +182,9 @@ export class ControlStore {
       if (existing) return this.asLease(existing);
       if (this.mode === 'phala') invariant(this.one("SELECT value FROM pool_meta WHERE key='mode'")?.value === 'active', 'POOL_DRAINING', 'The worker pool is draining.', 503);
       invariant(['suspended', 'interrupted'].includes(thread.status), 'THREAD_BUSY', 'Thread cannot be allocated.');
+      // Lease expiry fences the old worker; it does not persist its unsaved state.
+      // An absent or older checkpoint cannot authorize a fresh continuation.
+      invariant(!thread.needsCheckpoint && thread.activeOperations === 0, 'CHECKPOINT_RECOVERY_REQUIRED', 'Unsaved session state requires checkpoint recovery before allocating another worker.', 409);
       invariant(!this.one("SELECT b.worker FROM worker_bindings b JOIN workers w ON w.id=b.worker WHERE b.tenant=? AND b.thread=? AND w.status='destroy_pending'", scope.tenantId, scope.threadId), 'DESTRUCTION_PENDING', 'The previous worker must be confirmed destroyed before another allocation.', 503);
       const checkpoint = this.latestCheckpoint(scope);
       const worker = this.mode === 'phala'
