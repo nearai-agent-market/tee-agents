@@ -1,6 +1,6 @@
 import type { MeasuredDeployment } from '@nearai/inference-sdk/node';
 import { requireInference } from './errors.ts';
-import type { BuildPolicy, DeploymentApproval, InferencePolicy } from './types.ts';
+import type { BuildPolicy, ComposeManagerConfiguration, DeploymentApproval, InferencePolicy } from './types.ts';
 
 export function object(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -11,6 +11,21 @@ function buildPolicy(value: unknown): asserts value is BuildPolicy {
   requireInference(typeof value.repository === 'string' && /^[\w.-]+\/[\w.-]+$/.test(value.repository), 'INFERENCE_POLICY');
   requireInference(typeof value.workflow === 'string' && value.workflow.startsWith('.github/workflows/') && !value.workflow.includes('..'), 'INFERENCE_POLICY');
   requireInference(typeof value.commit === 'string' && /^[a-f0-9]{40}$/.test(value.commit), 'INFERENCE_POLICY');
+}
+
+function configuration(value: unknown): asserts value is ComposeManagerConfiguration {
+  requireInference(object(value) && Object.keys(value).length === 6
+    && Object.keys(value).every(key => ['version', 'repository', 'commit', 'file', 'fileSha256', 'services'].includes(key)), 'INFERENCE_POLICY');
+  requireInference(value.version === 1, 'INFERENCE_POLICY');
+  requireInference(typeof value.repository === 'string' && value.repository.length <= 256 && /^[\w.-]+\/[\w.-]+$/.test(value.repository)
+    && value.repository.split('/').every(part => part !== '.' && part !== '..'), 'INFERENCE_POLICY');
+  requireInference(typeof value.commit === 'string' && /^[a-f0-9]{40}$/.test(value.commit), 'INFERENCE_POLICY');
+  requireInference(typeof value.file === 'string' && value.file.length <= 512 && /^[\w.-]+(?:\/[\w.-]+)*$/.test(value.file)
+    && value.file.split('/').every(part => part !== '.' && part !== '..'), 'INFERENCE_POLICY');
+  requireInference(typeof value.fileSha256 === 'string' && /^[a-f0-9]{64}$/.test(value.fileSha256), 'INFERENCE_POLICY');
+  requireInference(Array.isArray(value.services) && value.services.length > 0 && value.services.length <= 256
+    && value.services.every(service => typeof service === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(service))
+    && new Set(value.services).size === value.services.length, 'INFERENCE_POLICY');
 }
 
 function deployment(value: unknown): asserts value is DeploymentApproval {
@@ -33,9 +48,13 @@ function deployment(value: unknown): asserts value is DeploymentApproval {
   if (p.kind === 'compose-manager') {
     buildPolicy(p.composeManagerImagePolicy);
     requireInference(object(p.composeManagerImagePolicy) && typeof p.composeManagerImagePolicy.imageRepository === 'string' && p.composeManagerImagePolicy.imageRepository.length > 0, 'INFERENCE_POLICY');
+    configuration(p.configuration);
+    requireInference((p.composeRepository === undefined || p.composeRepository === p.configuration.repository)
+      && (p.composeFile === undefined || p.composeFile === p.configuration.file), 'INFERENCE_POLICY');
+  } else {
+    requireInference(p.configuration === undefined && p.composeManagerImagePolicy === undefined
+      && p.composeRepository === undefined && p.composeFile === undefined, 'INFERENCE_POLICY');
   }
-  if (p.composeRepository !== undefined) requireInference(typeof p.composeRepository === 'string' && /^[\w.-]+\/[\w.-]+$/.test(p.composeRepository), 'INFERENCE_POLICY');
-  if (p.composeFile !== undefined) requireInference(typeof p.composeFile === 'string' && p.composeFile.length > 0 && !p.composeFile.includes('..') && !p.composeFile.startsWith('/'), 'INFERENCE_POLICY');
 }
 
 /** Snapshot operator configuration. No missing value enables a permissive default. */
@@ -66,11 +85,36 @@ export function validatePolicy(input: unknown): InferencePolicy {
   return structuredClone({ ...input, limits: { ...l, maxConcurrentRequests } }) as unknown as InferencePolicy;
 }
 
-/** Compares already authenticated measurements; the SDK remains the verifier. */
+/** The SDK authenticates the ordered action log before invoking deployment policy. */
+function matchesConfiguration(approval: DeploymentApproval, measured: MeasuredDeployment): boolean {
+  const provenance = approval.provenance;
+  if (provenance.kind === 'images') return measured.composeManager === undefined;
+  const expected = provenance.configuration, manager = measured.composeManager;
+  if (!expected || !manager || !Array.isArray(manager.actions) || manager.actions.length === 0 || manager.actions.length > 4096) return false;
+  // Select the latest deployment globally, never an older approved file hidden
+  // by a later deployment. Signed array order, not caller-provided timestamps,
+  // defines the ordering used by the vendor provenance helper too.
+  const index = manager.actions.findLastIndex(action => object(action) && action.action === 'compose_up');
+  if (index < 0) return false;
+  // A later down or unknown operation cannot establish that this scope remains
+  // deployed. Staging does not deploy; the SDK verifies the latest manager image.
+  if (manager.actions.slice(index + 1).some(action => !object(action)
+    || (action.action !== 'compose_stage' && action.action !== 'compose_manager_started'))) return false;
+  const action = manager.actions[index]!;
+  const services = action.services;
+  const expectedServices = [...expected.services].sort();
+  return action.commit === expected.commit && action.file === expected.file && action.file_sha256 === expected.fileSha256
+    && Array.isArray(services) && services.length === expected.services.length && services.every(service => typeof service === 'string')
+    && new Set(services).size === services.length
+    && [...services].sort().every((service, i) => service === expectedServices[i]);
+}
+
+/** Compares already authenticated measurements and configuration; the SDK remains the verifier. */
 export function matchDeployment(approvals: readonly DeploymentApproval[], measured: MeasuredDeployment): DeploymentApproval {
   const approved = approvals.find(a => a.appCompose === measured.appCompose
     && Object.keys(a.measurements).length === Object.keys(measured.runtimeMeasurements).filter(k => measured.runtimeMeasurements[k as keyof typeof measured.runtimeMeasurements] !== undefined).length
-    && Object.entries(a.measurements).every(([key, value]) => measured.runtimeMeasurements[key as keyof typeof measured.runtimeMeasurements] === value));
+    && Object.entries(a.measurements).every(([key, value]) => measured.runtimeMeasurements[key as keyof typeof measured.runtimeMeasurements] === value)
+    && matchesConfiguration(a, measured));
   requireInference(approved, 'INFERENCE_POLICY');
   return approved;
 }

@@ -6,6 +6,18 @@ export interface BuildPolicy {
   commit: string;
 }
 
+/** Reviewed dynamic configuration; image build approval remains separate. */
+export interface ComposeManagerConfiguration {
+  version: 1;
+  /** Trusted source used by the SDK; the action log does not report a repository. */
+  repository: string;
+  commit: string;
+  file: string;
+  fileSha256: string;
+  /** Exact, nonempty selected service set. An omitted/all-services action is not accepted. */
+  services: string[];
+}
+
 export interface DeploymentApproval {
   appCompose: string;
   measurements: { osImageHash?: string; composeHash?: string; snpLaunchMeasurement?: string };
@@ -13,6 +25,9 @@ export interface DeploymentApproval {
     kind: 'images' | 'compose-manager';
     imagePolicies: Record<string, BuildPolicy>;
     composeManagerImagePolicy?: BuildPolicy & { imageRepository: string };
+    /** Required for compose-manager provenance; compared with authenticated SDK actions. */
+    configuration?: ComposeManagerConfiguration;
+    /** Legacy aliases, if provided, must match configuration exactly. */
     composeRepository?: string;
     composeFile?: string;
   };

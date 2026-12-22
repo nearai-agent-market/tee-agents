@@ -12,13 +12,13 @@ export const NEAR_CHAT_ENDPOINT = 'https://cloud-api.near.ai/v1/chat/completions
 async function approveDeployment(approvals: DeploymentApproval[], measured: MeasuredDeployment): Promise<void> {
   const { provenance: p } = matchDeployment(approvals, measured);
   if (p.kind === 'compose-manager') {
-    requireInference(p.composeManagerImagePolicy, 'INFERENCE_POLICY');
+    requireInference(p.composeManagerImagePolicy && p.configuration, 'INFERENCE_POLICY');
     await verifyComposeManagerDeploymentImageProvenance({
       deployment: measured,
       imagePolicies: p.imagePolicies,
       composeManagerImagePolicy: p.composeManagerImagePolicy,
-      ...(p.composeRepository === undefined ? {} : { composeRepository: p.composeRepository }),
-      ...(p.composeFile === undefined ? {} : { composeFile: p.composeFile }),
+      composeRepository: p.configuration.repository,
+      composeFile: p.configuration.file,
     });
   } else {
     await verifyDeploymentImageProvenance({ appCompose: measured.appCompose, imagePolicies: p.imagePolicies });
