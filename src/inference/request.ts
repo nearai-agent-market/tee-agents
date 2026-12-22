@@ -72,5 +72,10 @@ export function validateChat(input: unknown, policy: InferencePolicy): Validated
   if (stream) body.stream_options = { include_usage: true };
   serialized = JSON.stringify(body);
   requireInference(Buffer.byteLength(serialized) <= policy.limits.requestBytes, 'INFERENCE_LIMIT');
-  return { serialized, stream, model: policy.model, outputTokens: Number(outputTokens), toolNames };
+  const choice = body.tool_choice;
+  const stopToolCallName = policy.responseCompatibility?.allowStopForForcedToolCalls === true
+    && object(choice) && object(choice.function) && typeof choice.function.name === 'string'
+    ? choice.function.name : undefined;
+  return { serialized, stream, model: policy.model, outputTokens: Number(outputTokens), toolNames,
+    ...(stopToolCallName === undefined ? {} : { stopToolCallName }) };
 }

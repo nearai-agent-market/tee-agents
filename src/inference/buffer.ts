@@ -1,6 +1,6 @@
 import { InferenceError, checkSignal, requireInference } from './errors.ts';
 import { object } from './policy.ts';
-import type { InferenceLimits, ValidatedChat, VerifiedOutput } from './types.ts';
+import type { InferenceLimits, InferenceResponseDiagnostic, ValidatedChat, VerifiedOutput } from './types.ts';
 
 export interface ParsedCompletion extends VerifiedOutput {
   id: string;
@@ -74,9 +74,13 @@ function deltaFields(value: Record<string, unknown>): void {
   }
 }
 
-function finish(reason: unknown, tools: ToolFragment[], request: ValidatedChat): void {
+function finish(reason: unknown, tools: ToolFragment[], request: ValidatedChat, hasRefusal: boolean): void {
   requireInference(reason === 'stop' || reason === 'tool_calls', 'INFERENCE_RESPONSE');
-  requireInference((reason === 'tool_calls') === (tools.length > 0), 'INFERENCE_RESPONSE');
+  // vLLM preserves "stop" for a forced single named tool. This opt-in changes
+  // format acceptance only: original bytes and all receipt/release gates remain.
+  const compatibleStop = reason === 'stop' && request.stopToolCallName !== undefined
+    && tools.length === 1 && tools[0]!.name === request.stopToolCallName && !hasRefusal;
+  requireInference((reason === 'tool_calls') === (tools.length > 0) || compatibleStop, 'INFERENCE_RESPONSE');
   validTools(tools, request);
 }
 
@@ -96,7 +100,7 @@ function parseCompletion(text: string, request: ValidatedChat, limits: Inference
       tools.push({ id: call.id, name: call.function.name, args: call.function.arguments });
     }
   }
-  finish(choice.finish_reason, tools, request);
+  finish(choice.finish_reason, tools, request, typeof choice.message.refusal === 'string' && choice.message.refusal.length > 0);
   return { id: String(value.id), ...usage(value.usage, request, limits) };
 }
 
@@ -105,6 +109,7 @@ function parseStream(text: string, request: ValidatedChat, limits: InferenceLimi
   let terminal = false;
   let done = false;
   let responseUsage: ReturnType<typeof usage> | undefined;
+  let hasRefusal = false;
   const tools = new Map<number, ToolFragment>();
   let data: string[] = [];
   const dispatch = () => {
@@ -134,6 +139,7 @@ function parseStream(text: string, request: ValidatedChat, limits: InferenceLimi
     const choice = choices[0];
     const delta = choice.delta as Record<string, unknown>;
     deltaFields(delta);
+    hasRefusal ||= typeof delta.refusal === 'string' && delta.refusal.length > 0;
     if (delta.tool_calls !== undefined) {
       requireInference(Array.isArray(delta.tool_calls), 'INFERENCE_RESPONSE');
       for (const call of delta.tool_calls) {
@@ -152,7 +158,7 @@ function parseStream(text: string, request: ValidatedChat, limits: InferenceLimi
     }
     if (choice.finish_reason !== undefined && choice.finish_reason !== null) {
       requireInference([...tools.keys()].every((key, index) => key === index), 'INFERENCE_RESPONSE');
-      finish(choice.finish_reason, [...tools.values()], request);
+      finish(choice.finish_reason, [...tools.values()], request, hasRefusal);
       terminal = true;
     }
   };
@@ -170,20 +176,85 @@ function parseStream(text: string, request: ValidatedChat, limits: InferenceLimi
   return { id, ...responseUsage };
 }
 
-export async function collectCompletion(response: Response, request: ValidatedChat, limits: InferenceLimits, signal: AbortSignal): Promise<ParsedCompletion> {
+/** Only explicit known fields become booleans, bounded counts or fixed enums. */
+function responseDiagnostic(response: Response, request: ValidatedChat, body: Uint8Array | undefined, stage: InferenceResponseDiagnostic['stage']): Readonly<InferenceResponseDiagnostic> {
+  const media = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
+  const count = (value: unknown): number | null => Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= 1_000_000_000 ? Number(value) : null;
+  const result: { -readonly [K in keyof InferenceResponseDiagnostic]: InferenceResponseDiagnostic[K] } = {
+    schemaVersion: 1, verification: 'unverified', stage, stream: request.stream,
+    status: response.status, contentType: media === 'application/json' ? 'json' : media === 'text/event-stream' ? 'sse' : media === undefined ? 'missing' : 'other',
+    bodyBytes: body?.byteLength ?? null, json: 'unread', objectMatches: null, modelMatches: null, idValid: null, errorPresent: null,
+    choiceCount: null, choiceIndexValid: null, messageRoleValid: null, textFieldsValid: null, finishReason: 'missing',
+    toolCount: null, toolNamesDeclared: null, toolArgumentsObject: null, toolIdsValid: null,
+    usagePresent: null, usageCountsValid: null, usageTotalMatches: null, completionTokens: null, totalTokens: null,
+  };
+  if (body === undefined || request.stream) return Object.freeze(result);
+  let value: unknown;
+  try { value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body)); }
+  catch { result.json = 'invalid'; return Object.freeze(result); }
+  if (!object(value)) { result.json = 'other'; return Object.freeze(result); }
+  result.json = 'object'; result.objectMatches = value.object === 'chat.completion'; result.modelMatches = value.model === request.model;
+  result.idValid = typeof value.id === 'string' && value.id.length > 0 && value.id.length <= 256; result.errorPresent = value.error !== undefined;
+  result.choiceCount = Array.isArray(value.choices) ? count(value.choices.length) : null;
+  const choice: unknown = Array.isArray(value.choices) ? value.choices[0] : undefined;
+  if (object(choice)) {
+    result.choiceIndexValid = choice.index === 0;
+    const reason = choice.finish_reason;
+    result.finishReason = reason === undefined || reason === null ? 'missing'
+      : reason === 'stop' || reason === 'tool_calls' || reason === 'length' || reason === 'content_filter' || reason === 'function_call' ? reason : 'other';
+    const message = choice.message;
+    result.messageRoleValid = object(message) && message.role === 'assistant';
+    if (object(message)) {
+      result.textFieldsValid = ['content', 'refusal', 'reasoning', 'reasoning_content', 'reasoning_text'].every(key => message[key] === undefined || message[key] === null || typeof message[key] === 'string');
+      const tools = message.tool_calls === undefined ? [] : message.tool_calls;
+      result.toolCount = Array.isArray(tools) ? count(tools.length) : null;
+      // The diagnostic never scans more than the maximum supported declared tools.
+      if (Array.isArray(tools) && tools.length <= 256) {
+        const ids = new Set<string>();
+        result.toolNamesDeclared = tools.every(tool => object(tool) && tool.type === 'function' && object(tool.function) && typeof tool.function.name === 'string' && request.toolNames.has(tool.function.name));
+        result.toolArgumentsObject = tools.every(tool => {
+          if (!object(tool) || !object(tool.function) || typeof tool.function.arguments !== 'string') return false;
+          try { return object(JSON.parse(tool.function.arguments)); } catch { return false; }
+        });
+        result.toolIdsValid = tools.every(tool => {
+          if (!object(tool) || typeof tool.id !== 'string' || tool.id.length === 0 || ids.has(tool.id)) return false;
+          ids.add(tool.id); return true;
+        });
+      }
+    }
+  }
+  result.usagePresent = object(value.usage);
+  if (object(value.usage)) {
+    const prompt = count(value.usage.prompt_tokens), completion = count(value.usage.completion_tokens), total = count(value.usage.total_tokens);
+    result.completionTokens = completion; result.totalTokens = total;
+    result.usageCountsValid = prompt !== null && completion !== null && total !== null;
+    result.usageTotalMatches = prompt !== null && completion !== null && total !== null && total === prompt + completion;
+  }
+  return Object.freeze(result);
+}
+
+export async function collectCompletion(response: Response, request: ValidatedChat, limits: InferenceLimits, signal: AbortSignal,
+  onResponseFailure?: (diagnostic: Readonly<InferenceResponseDiagnostic>) => void): Promise<ParsedCompletion> {
   let body: Uint8Array | undefined;
+  let stage: InferenceResponseDiagnostic['stage'] = 'headers';
   try {
     if (!response.ok) throw new InferenceError('INFERENCE_UPSTREAM');
     const contentType = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
     requireInference(contentType === (request.stream ? 'text/event-stream' : 'application/json'), 'INFERENCE_RESPONSE');
     const declared = response.headers.get('content-length');
     if (declared !== null) requireInference(/^\d+$/.test(declared) && Number(declared) <= limits.responseBytes, 'INFERENCE_LIMIT');
-    body = await readBoundedBody(response.body, limits.responseBytes, signal);
+    stage = 'body'; body = await readBoundedBody(response.body, limits.responseBytes, signal);
     let text: string;
+    stage = 'utf8';
     try { text = new TextDecoder('utf-8', { fatal: true }).decode(body); } catch { throw new InferenceError('INFERENCE_RESPONSE'); }
+    stage = 'completion';
     const completion = request.stream ? parseStream(text, request, limits) : parseCompletion(text, request, limits);
     return { ...completion, body, contentType };
   } catch (error) {
+    if (onResponseFailure && !signal.aborted && error instanceof InferenceError && (error.code === 'INFERENCE_RESPONSE' || error.code === 'INFERENCE_LIMIT')) {
+      // Diagnostics cannot change the failing result, release data or replace a receipt.
+      try { onResponseFailure(responseDiagnostic(response, request, body, stage)); } catch { /* Optional observer failures are isolated. */ }
+    }
     body?.fill(0);
     await response.body?.cancel().catch(() => undefined);
     throw error;

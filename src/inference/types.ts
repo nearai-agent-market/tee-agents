@@ -53,6 +53,8 @@ export interface InferencePolicy {
   model: string;
   gatewayDeployments: DeploymentApproval[];
   modelDeployments: DeploymentApproval[];
+  /** Operator-only format compatibility; omitted/false preserves strict tool finish reasons. */
+  responseCompatibility?: { allowStopForForcedToolCalls: boolean };
   limits: InferenceLimits;
 }
 
@@ -86,6 +88,36 @@ export interface InferenceEvidence {
   outputBytes: number;
 }
 
+/** Failure-only compatibility metadata. Never a verified receipt or model output. */
+export interface InferenceResponseDiagnostic {
+  readonly schemaVersion: 1;
+  readonly verification: 'unverified';
+  readonly stage: 'headers' | 'body' | 'utf8' | 'completion';
+  readonly stream: boolean;
+  readonly status: number;
+  readonly contentType: 'json' | 'sse' | 'missing' | 'other';
+  readonly bodyBytes: number | null;
+  readonly json: 'unread' | 'invalid' | 'object' | 'other';
+  readonly objectMatches: boolean | null;
+  readonly modelMatches: boolean | null;
+  readonly idValid: boolean | null;
+  readonly errorPresent: boolean | null;
+  readonly choiceCount: number | null;
+  readonly choiceIndexValid: boolean | null;
+  readonly messageRoleValid: boolean | null;
+  readonly textFieldsValid: boolean | null;
+  readonly finishReason: 'stop' | 'tool_calls' | 'length' | 'content_filter' | 'function_call' | 'missing' | 'other';
+  readonly toolCount: number | null;
+  readonly toolNamesDeclared: boolean | null;
+  readonly toolArgumentsObject: boolean | null;
+  readonly toolIdsValid: boolean | null;
+  readonly usagePresent: boolean | null;
+  readonly usageCountsValid: boolean | null;
+  readonly usageTotalMatches: boolean | null;
+  readonly completionTokens: number | null;
+  readonly totalTokens: number | null;
+}
+
 export interface InferenceRequest {
   body: unknown;
   guard: OperationGuard;
@@ -99,4 +131,6 @@ export interface ValidatedChat {
   model: string;
   outputTokens: number;
   toolNames: ReadonlySet<string>;
+  /** Set only by operator policy plus an exact, validated named tool_choice. Never serialized upstream. */
+  stopToolCallName?: string;
 }

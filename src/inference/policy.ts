@@ -62,6 +62,11 @@ export function validatePolicy(input: unknown): InferencePolicy {
   requireInference(object(input), 'INFERENCE_POLICY');
   requireInference(typeof input.version === 'string' && /^[\w.-]{1,100}$/.test(input.version), 'INFERENCE_POLICY');
   requireInference(typeof input.model === 'string' && /^[\w.-]+\/[\w./-]+$/.test(input.model), 'INFERENCE_POLICY');
+  if (input.responseCompatibility !== undefined) {
+    const compatibility = input.responseCompatibility;
+    requireInference(object(compatibility) && Object.keys(compatibility).length === 1
+      && typeof compatibility.allowStopForForcedToolCalls === 'boolean', 'INFERENCE_POLICY');
+  }
   for (const key of ['gatewayDeployments', 'modelDeployments']) {
     const records = input[key];
     requireInference(Array.isArray(records) && records.length > 0 && records.length <= 16, 'INFERENCE_POLICY');

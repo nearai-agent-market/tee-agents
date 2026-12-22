@@ -4,12 +4,14 @@ import { collectCompletion } from './buffer.ts';
 import { InferenceError, checkSignal, requireInference, sanitizeInferenceError } from './errors.ts';
 import { validatePolicy } from './policy.ts';
 import { validateChat } from './request.ts';
-import type { InferenceClientFactory, InferenceEvidence, InferencePolicy, InferenceRequest, ValidatedChat, VerifiedInferenceClient } from './types.ts';
+import type { InferenceClientFactory, InferenceEvidence, InferencePolicy, InferenceRequest, InferenceResponseDiagnostic, ValidatedChat, VerifiedInferenceClient } from './types.ts';
 
 export interface GatewayDependencies {
   clientFactory: InferenceClientFactory;
   /** Persist metadata only. Failure prevents release. */
   recordEvidence(evidence: InferenceEvidence): Promise<void>;
+  /** Synchronous failure-only compatibility metadata, never verified output. */
+  onResponseFailure?(diagnostic: Readonly<InferenceResponseDiagnostic>): void;
 }
 
 async function guardActive(guard: OperationGuard, signal: AbortSignal): Promise<void> {
@@ -97,7 +99,7 @@ export class VerifiedChatGateway {
       client = this.dependencies.clientFactory();
       response = await client.fetch(body.serialized, signal);
       checkSignal(signal);
-      const completion = await collectCompletion(response, body, this.policy.limits, signal);
+      const completion = await collectCompletion(response, body, this.policy.limits, signal, this.dependencies.onResponseFailure);
       buffered = completion.body;
       await this.verify(client, completion.id, controller, signal);
       const evidence: InferenceEvidence = {
