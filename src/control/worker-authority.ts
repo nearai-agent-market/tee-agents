@@ -81,7 +81,7 @@ export class WorkerAuthorityService {
     const extras: Record<WorkerAuthorityAction, string[]> = {
       authorize: ['token', 'rpcAction'], 'assert-lease': [], 'assert-enrollment': ['enrollment'], 'record-output': ['messageId', 'output'],
       'begin-checkpoint': [], 'before-checkpoint-commit': ['checkpoint'], 'commit-checkpoint': ['checkpoint'], 'finish-suspend': ['checkpointId'],
-      'checkpoint-failed': [], 'turn-settled': ['messageId', 'interrupted'], 'assert-suspended': ['checkpoint'], 'assert-deleted': [], 'backup-put': ['checkpoint', 'receipt'], 'backup-get': ['checkpoint'], 'gateway-capability': ['purpose'],
+      'checkpoint-failed': ['diagnostic'], 'turn-settled': ['messageId', 'interrupted'], 'assert-suspended': ['checkpoint'], 'assert-deleted': [], 'backup-put': ['checkpoint', 'receipt'], 'backup-get': ['checkpoint'], 'gateway-capability': ['purpose'],
     };
     fields(input, ['lease', ...extras[action]]);
     if (action === 'authorize') {
@@ -93,7 +93,7 @@ export class WorkerAuthorityService {
     }
     if (action === 'assert-deleted') { this.options.store.assertDeletedWorker(lease); return { ok: true }; }
     if (action === 'checkpoint-failed') {
-      this.options.store.assertLease(lease); this.options.store.checkpointFailed(lease); this.options.store.assertLease(lease); return { ok: true };
+      this.options.store.assertLease(lease); this.options.store.checkpointFailed(lease, input.diagnostic); this.options.store.assertLease(lease); return { ok: true };
     }
     this.active(lease);
     if (action === 'gateway-capability') {

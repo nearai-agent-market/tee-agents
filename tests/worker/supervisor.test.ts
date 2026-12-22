@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { WorkerSupervisor } from '../../src/worker/supervisor.ts';
 import type { SupervisorOptions } from '../../src/worker/supervisor.ts';
 import type { CheckpointRef } from '../../src/core/contracts.ts';
+import { PlatformError } from '../../src/core/errors.ts';
+import { checkpointFailureDiagnostic, validateCheckpointFailureDiagnostic, type CheckpointFailureDiagnostic, type CheckpointFailureStage } from '../../src/worker/checkpoint-diagnostics.ts';
 
 function fixture(fail?: string) {
   const events: string[] = [];
@@ -72,4 +74,44 @@ test('lease revocation after capture prevents commit, restart and deletion', asy
   await f.supervisor.start(); await assert.rejects(f.supervisor.suspend(), /stale/);
   assert.equal(f.events.includes('commit'), false); assert.equal(f.events.includes('destroy'), false);
   assert.equal(f.supervisor.phase, 'quarantined');
+});
+
+for (const stage of ['begin', 'quiesce', 'capture', 'backup', 'commit', 'restart', 'suspend'] as const) test(`checkpoint failure records trusted ${stage} before quarantine without replay or deletion`, async () => {
+  const f = fixture(); await f.supervisor.start();
+  const diagnostics: CheckpointFailureDiagnostic[] = [];
+  f.options.lifecycle.checkpointFailed = async (_lease, diagnostic) => {
+    assert.equal(f.supervisor.phase, 'checkpointing'); assert(diagnostic); diagnostics.push(diagnostic);
+  };
+  const fail = async () => { throw new PlatformError('RUNTIME_STOP_FORCED', 'synthetic secret that must never be copied'); };
+  if (stage === 'begin') f.options.lifecycle.beginCheckpoint = fail;
+  if (stage === 'quiesce') f.options.runtime.quiesce = fail;
+  if (stage === 'capture') f.options.checkpoints.capture = fail;
+  if (stage === 'backup') f.options.lifecycle.beforeCheckpointCommit = fail;
+  if (stage === 'commit') f.options.lifecycle.commitCheckpoint = fail;
+  if (stage === 'restart') f.options.runtime.start = fail;
+  if (stage === 'suspend') f.options.lifecycle.finishSuspend = fail;
+  await assert.rejects(stage === 'restart' ? f.supervisor.runTurn('message', 'synthetic input') : f.supervisor.suspend(), { code: 'RUNTIME_STOP_FORCED' });
+  assert.deepEqual(diagnostics, [{ stage, code: 'RUNTIME_STOP_FORCED' }]);
+  assert.equal(f.supervisor.phase, 'quarantined'); assert.equal(f.events.includes('destroy'), false);
+  assert.equal(JSON.stringify(diagnostics).includes('synthetic secret'), false);
+});
+
+test('checkpoint diagnostics redact arbitrary exceptions and reject extra remote fields', () => {
+  const secret = 'AWS_SECRET_ACCESS_KEY_SYNTHETIC_VALUE';
+  for (const error of [new Error(secret), { code: secret }, { code: 'BACKUP_FAILED_' + secret }, { get code() { throw new Error(secret); } }]) {
+    assert.deepEqual(checkpointFailureDiagnostic('capture', error), { stage: 'capture', code: 'UNKNOWN' });
+  }
+  assert.deepEqual(checkpointFailureDiagnostic('quiesce', new DOMException('private URL', 'TimeoutError')), { stage: 'quiesce', code: 'OPERATION_TIMEOUT' });
+  for (const value of [{ stage: 'capture', code: secret }, { stage: secret, code: 'UNKNOWN' }, { stage: 'capture', code: 'UNKNOWN', message: secret }, null]) {
+    assert.throws(() => validateCheckpointFailureDiagnostic(value), { code: 'CHECKPOINT_DIAGNOSTIC' });
+  }
+});
+
+test('failed settlement records begin diagnostic while preserving the original error', async () => {
+  const f = fixture(), diagnostics: { stage: CheckpointFailureStage; code: string }[] = [];
+  await f.supervisor.start();
+  f.options.lifecycle.turnSettled = async () => { throw new PlatformError('AUTHORITY_UNCERTAIN', 'synthetic private callback'); };
+  f.options.lifecycle.checkpointFailed = async (_lease, diagnostic) => { if (diagnostic) diagnostics.push(diagnostic); };
+  await assert.rejects(f.supervisor.runTurn('message', 'synthetic input'), { code: 'AUTHORITY_UNCERTAIN' });
+  assert.deepEqual(diagnostics, [{ stage: 'begin', code: 'AUTHORITY_UNCERTAIN' }]); assert.equal(f.events.includes('capture'), false);
 });

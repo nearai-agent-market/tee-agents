@@ -133,6 +133,17 @@ test('lost callback acknowledgement is reported uncertain without replaying dura
   assert.equal(f.outputRequests, 1); f.store.assertTurnOutput(f.lease, message.id);
   assert.equal(f.store.getThread(f.lease).checkpointId, null); assert.equal(f.store.workerStatus('worker'), 'leased');
 });
+test('actual verified supervisor TLS carries only the finite checkpoint diagnostic to durable control state', async t => {
+  const f = await fixture(t), client = await WorkerAuthorityClient.connect({ connection: f.connection, lease: f.lease }); t.after(() => client.close());
+  const diagnostic = { stage: 'capture' as const, code: 'CHECKPOINT_LINK' };
+  await client.lifecycle.checkpointFailed!(f.lease, diagnostic);
+  assert.deepEqual(f.store.checkpointFailure(f.lease), { ...diagnostic, recordedAt: f.store.checkpointFailure(f.lease)!.recordedAt });
+  assert.equal(f.store.workerStatus(f.lease.workerId), 'quarantined');
+  await client.lifecycle.checkpointFailed!(f.lease); assert.equal(f.store.checkpointFailure(f.lease)?.code, 'CHECKPOINT_LINK');
+  await assert.rejects(client.lifecycle.checkpointFailed!(f.lease, { ...diagnostic, code: 'PRIVATE_KEY_SYNTHETIC' }), { code: 'CHECKPOINT_DIAGNOSTIC' });
+  assert.equal(f.observed.filter(item => item.path === '/v1/worker-authority/checkpoint-failed').length, 2);
+});
+
 for (const operation of ['gateway-capability', 'assert-lease'] as const) test(`cancelling ${operation} closes its actual authority TLS request without retry`, async t => {
   const f = await fixture(t, { stall: operation });
   const client = await WorkerAuthorityClient.connect({ connection: f.connection, lease: f.lease }); t.after(() => client.close());

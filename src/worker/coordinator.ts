@@ -195,7 +195,7 @@ export class ThreadRunner {
           commitCheckpoint: async (current, ref) => { this.options.store.commitCheckpoint(current, ref); },
           finishSuspend: async (current, id) => { this.options.store.finishSuspend(current, id); if (session.renewal) clearInterval(session.renewal); },
           recordWorkerDestroyed: async id => { this.options.store.recordWorkerDestroyed(id); },
-          checkpointFailed: async current => { this.options.store.checkpointFailed(current); },
+          checkpointFailed: async (current, diagnostic) => { this.options.store.checkpointFailed(current, diagnostic); },
           turnSettled: async (current, messageId, outcome) => {
             await guard.assertActive();
             if (!outcome.interrupted && resources.collectOutput) {

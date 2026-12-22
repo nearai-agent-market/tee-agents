@@ -15,6 +15,14 @@ an operational cloud S3 probe and authenticated Market worker-tool discovery. Th
 not establish an end-to-end session or approve the complete inference serving
 trust scope for private customer data.
 
+A subsequent public-fixture test admitted two simultaneous turns on distinct
+verified Phala workers. Both turns were interrupted before a checkpoint was
+committed; fresh-worker recovery was therefore not attempted. The failed
+checkpoint guard retained the assigned workers and their control/storage
+dependencies. This is a failed functional test, not successful concurrency or
+recovery acceptance. The interruption timing matched a configured two-minute
+boundary, but timing alone does not establish the failure's cause.
+
 ## Implemented code and remaining composition
 
 | Boundary | Implemented and locally testable | Required before a production claim |

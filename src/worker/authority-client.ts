@@ -7,6 +7,7 @@ import type { WorkerAuthorityAction } from '../control/worker-authority.ts';
 import { connectVerifiedDestination, type ConnectionOptionsVerified, type VerifiedDestination } from '../providers/channel.ts';
 import { sameRpcLease, validateRpcLease, type WorkerEnrollment, type WorkerRpcAction } from './rpc.ts';
 import type { WorkerLifecycle } from './supervisor.ts';
+import { validateCheckpointFailureDiagnostic } from './checkpoint-diagnostics.ts';
 
 export interface WorkerAuthorityClientOptions {
   connection: ConnectionOptionsVerified;
@@ -100,7 +101,7 @@ export class WorkerAuthorityClient {
     commitCheckpoint: async (lease, checkpoint) => { await this.request('commit-checkpoint', lease, { checkpoint }); },
     finishSuspend: async (lease, checkpointId) => { await this.request('finish-suspend', lease, { checkpointId }); },
     recordWorkerDestroyed: async () => { throw new PlatformError('CONTROLLER_ONLY', 'Infrastructure destruction is owned by the controller.', 403); },
-    checkpointFailed: async lease => { await this.request('checkpoint-failed', lease); },
+    checkpointFailed: async (lease, diagnostic) => { await this.request('checkpoint-failed', lease, diagnostic === undefined ? {} : { diagnostic: validateCheckpointFailureDiagnostic(diagnostic) }); },
     turnSettled: async (lease, messageId, outcome) => { await this.request('turn-settled', lease, { messageId, interrupted: outcome.interrupted }); },
   };
   readonly receipts: BackupReceipts = {

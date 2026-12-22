@@ -155,10 +155,12 @@ test('assigned worker and failed checkpoint survive drain with sanitized checkpo
   const deployment = f.store.createDeployment('tenant', version, 'package-ref'), thread = f.store.createThread('tenant', deployment), lease = f.store.allocate(thread);
   const checkpoint = { ...version, tenantId: thread.tenantId, threadId: thread.threadId, id: 'saved-checkpoint', digest: 'sha256:' + '22'.repeat(32), bytes: 1, createdAt: Date.now(), generation: lease.generation, interrupted: false };
   f.store.beginCheckpoint(lease); f.store.putBackupReceipt(checkpoint, { tenantId: thread.tenantId, threadId: thread.threadId, format: 1, snapshotId: 'synthetic-private-snapshot-id', sourcePath: '/private/checkpoint/source' }); f.store.commitCheckpoint(lease, checkpoint);
-  f.store.beginCheckpoint(lease); f.store.checkpointFailed(lease);
+  f.store.beginCheckpoint(lease); f.store.checkpointFailed(lease, { stage: 'quiesce', code: 'RUNTIME_STOP_FORCED' });
   await f.operator.drain(); const snapshot = await f.operator.snapshot(), row = snapshot.entries[0]!;
   assert.equal(row.state, 'quarantined'); assert.equal(row.everAssigned, true); assert.equal(row.assignment?.threadStatus, 'checkpointing');
   assert.equal(row.assignment?.latestThreadCheckpoint?.id, checkpoint.id); assert.equal(row.assignment?.latestThreadCheckpoint?.backupReceiptPresent, true);
+  assert.deepEqual(row.assignment?.checkpointFailure, f.store.checkpointFailure(lease));
+  assert.equal(row.assignment?.checkpointFailure?.stage, 'quiesce'); assert.equal(row.assignment?.checkpointFailure?.code, 'RUNTIME_STOP_FORCED');
   assert.equal(row.deletionAuthorization, null); assert.equal(f.calls.destroyed.length, 0); assert.equal(f.store.getThread(thread).workerId, lease.workerId);
   const encoded = JSON.stringify(snapshot); for (const secret of [lease.epoch, 'synthetic-private-snapshot-id', '/private/checkpoint/source']) assert(!encoded.includes(secret));
 });

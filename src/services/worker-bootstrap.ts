@@ -169,7 +169,7 @@ export async function createWorkerBootstrap(options: WorkerBootstrapOptions, dep
     commitCheckpoint: async (lease, checkpoint) => authority(lease).lifecycle.commitCheckpoint(lease, checkpoint),
     finishSuspend: async (lease, id) => authority(lease).lifecycle.finishSuspend(lease, id),
     recordWorkerDestroyed: async () => { throw new PlatformError('CONTROLLER_ONLY', 'CVM destruction belongs to the controller.', 403); },
-    checkpointFailed: async lease => authority(lease).lifecycle.checkpointFailed?.(lease),
+    checkpointFailed: async (lease, diagnostic) => authority(lease).lifecycle.checkpointFailed?.(lease, diagnostic),
     turnSettled: async (lease, id, outcome) => authority(lease).lifecycle.turnSettled?.(lease, id, outcome),
   };
   const requireCheckpoints = (): RemoteSnapshots => { invariant(checkpoints, 'STORAGE_UNAVAILABLE', 'Assigned remote checkpoint storage is unavailable.', 503); return checkpoints; };

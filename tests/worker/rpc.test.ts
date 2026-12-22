@@ -11,7 +11,7 @@ import { ControlStore } from '../../src/control/store.ts';
 import { ThreadContentStore } from '../../src/control/content.ts';
 import { FileCheckpointStore } from '../../src/storage/checkpoints.ts';
 import type { Lease, OperationGuard, RuntimeVersion } from '../../src/core/contracts.ts';
-import { invariant } from '../../src/core/errors.ts';
+import { invariant, PlatformError } from '../../src/core/errors.ts';
 import { WorkerRpcService, sameRpcLease } from '../../src/worker/rpc.ts';
 import type { WorkerRpcOptions, WorkerEnrollment } from '../../src/worker/rpc.ts';
 
@@ -201,4 +201,22 @@ test('failure to verify the restarted process barrier prevents terminal cleanup 
   const restarted = f.service({ stopAssignedRuntime: async () => { throw new Error('process termination uncertain'); } });
   await assert.rejects(restarted.execute('delete', { operationId: 'delete-restarted', lease: f.lease }, f.terminalToken), /termination uncertain/);
   assert.equal(f.events.includes('delete-session'), false); assert.equal(f.store.getThread(f.scope).status, 'deleting');
+});
+
+test('worker RPC preserves the supervisor capture diagnostic through outer reasonless quarantine', async t => {
+  const f = await fixture(t);
+  const rpc = f.service({
+    checkpoints: {
+      capture: async () => { throw new PlatformError('CHECKPOINT_LINK', 'private workspace path must not be copied'); },
+      restore: request => f.options.checkpoints.restore(request), removeThread: scope => f.options.checkpoints.removeThread(scope),
+    },
+    lifecycle: { ...f.options.lifecycle, checkpointFailed: async (lease, diagnostic) => { f.store.checkpointFailed(lease, diagnostic); } },
+  });
+  await rpc.execute('enroll', f.enrollment, f.token);
+  const message = f.store.acceptMessage(f.scope, 'capture-failure-message', version.packageDigest, 'input'); f.store.nextMessage(f.lease);
+  await assert.rejects(rpc.execute('turn', { operationId: message.id, messageId: message.id, text: 'synthetic input', lease: f.lease }, f.token), { code: 'CHECKPOINT_LINK' });
+  const diagnostic = f.store.checkpointFailure(f.lease); assert(diagnostic);
+  assert.deepEqual({ stage: diagnostic.stage, code: diagnostic.code }, { stage: 'capture', code: 'CHECKPOINT_LINK' });
+  assert.equal(f.store.workerStatus(f.lease.workerId), 'quarantined'); assert.equal(f.store.latestCheckpoint(f.scope), undefined);
+  assert.equal(f.turns, 1); assert.equal(f.events.includes('destroyed'), false); assert.equal(JSON.stringify(diagnostic).includes('private workspace'), false);
 });

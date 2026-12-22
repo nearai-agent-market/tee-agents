@@ -247,7 +247,7 @@ export class WorkerRpcService {
           beforeCheckpointCommit: async (lease, ref) => this.options.lifecycle.beforeCheckpointCommit?.(lease, ref),
           finishSuspend: async (lease, id) => this.options.lifecycle.finishSuspend(lease, id),
           recordWorkerDestroyed: async id => this.options.lifecycle.recordWorkerDestroyed(id),
-          checkpointFailed: async lease => this.options.lifecycle.checkpointFailed?.(lease),
+          checkpointFailed: async (lease, diagnostic) => this.options.lifecycle.checkpointFailed?.(lease, diagnostic),
           turnSettled: async (lease, messageId, outcome) => {
             output = undefined; committed = undefined;
             if (!outcome.interrupted) {

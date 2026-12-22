@@ -69,6 +69,20 @@ test('quarantine closes all active callbacks but terminal postconditions use imm
   f.store.beginDeletion(f.lease); await f.service.execute('assert-deleted', { lease: f.lease }, 'worker');
   await assert.rejects(f.service.execute('assert-deleted', { lease: { ...f.lease, generation: 2 } }, 'worker'), { code: 'WORKER_ENROLLMENT_MISMATCH' });
 });
+
+test('checkpoint failure callbacks require exact supervisor lease and finite diagnostics', async t => {
+  const f = await fixture(t), diagnostic = { stage: 'backup', code: 'BACKUP_UNVERIFIED' };
+  for (const value of [{ ...diagnostic, code: 'BACKUP_SECRET_SYNTHETIC' }, { ...diagnostic, detail: 'private' }]) {
+    await assert.rejects(f.service.execute('checkpoint-failed', { lease: f.lease, diagnostic: value }, 'worker'), { code: 'CHECKPOINT_DIAGNOSTIC' });
+    assert.equal(f.store.checkpointFailure(f.lease), undefined); assert.equal(f.store.workerStatus('worker'), 'leased');
+  }
+  await assert.rejects(f.service.execute('checkpoint-failed', { lease: f.lease, diagnostic }, 'other'), { code: 'WRONG_WORKER' });
+  await assert.rejects(f.service.execute('checkpoint-failed', { lease: { ...f.lease, generation: 2 }, diagnostic }, 'worker'), { code: 'WORKER_ENROLLMENT_MISMATCH' });
+  await f.service.execute('checkpoint-failed', { lease: f.lease, diagnostic }, 'worker');
+  const recorded = f.store.checkpointFailure(f.lease); assert(recorded); assert.deepEqual({ stage: recorded.stage, code: recorded.code }, diagnostic);
+  await f.service.execute('checkpoint-failed', { lease: f.lease }, 'worker'); assert.deepEqual(f.store.checkpointFailure(f.lease), recorded);
+  f.store.beginDeletion(f.lease); await assert.rejects(f.service.execute('checkpoint-failed', { lease: f.lease, diagnostic }, 'worker'), { code: 'THREAD_DELETED' });
+});
 test('suspension callbacks revoke active authority and keep only exact terminal confirmation', async t => {
   const f = await fixture(t), run = (action: Parameters<typeof f.service.execute>[0], fields = {}) => f.service.execute(action, { lease: f.lease, ...fields }, 'worker');
   await run('begin-checkpoint'); await run('backup-put', { checkpoint: f.checkpoint, receipt: f.receipt }); await run('commit-checkpoint', { checkpoint: f.checkpoint });

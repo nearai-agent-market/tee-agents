@@ -1,6 +1,7 @@
 import type { CheckpointRef, Lease, OperationGuard, RuntimeVersion, WorkerProvider, WorkerRuntime } from '../core/contracts.ts';
 import { invariant } from '../core/errors.ts';
 import type { CheckpointStore, MutableRoot } from '../storage/checkpoints.ts';
+import { checkpointFailureDiagnostic, type CheckpointFailureDiagnostic, type CheckpointFailureStage } from './checkpoint-diagnostics.ts';
 
 export interface WorkerLifecycle {
   beginCheckpoint(lease: Lease): Promise<void>;
@@ -9,7 +10,7 @@ export interface WorkerLifecycle {
   commitCheckpoint(lease: Lease, checkpoint: CheckpointRef): Promise<void>;
   finishSuspend(lease: Lease, checkpointId: string): Promise<void>;
   recordWorkerDestroyed(workerId: string): Promise<void>;
-  checkpointFailed?(lease: Lease): Promise<void>;
+  checkpointFailed?(lease: Lease, diagnostic?: CheckpointFailureDiagnostic): Promise<void>;
   /** Clear the control-plane active-operation record before its checkpoint transaction. */
   turnSettled?(lease: Lease, messageId: string, outcome: { interrupted: boolean }): Promise<void>;
 }
@@ -73,10 +74,13 @@ export class WorkerSupervisor {
       await this.options.runtime.runTurn(messageId, text, this.options.guard);
     } catch (error) { turnError = error; }
     let saved: CheckpointRef;
+    let checkpointStarted = false;
     try {
       await this.options.lifecycle.turnSettled?.(this.options.lease, messageId, { interrupted: turnError !== undefined });
+      checkpointStarted = true;
       saved = await this.save(false, turnError !== undefined);
     } catch (error) {
+      if (!checkpointStarted) await this.options.lifecycle.checkpointFailed?.(this.options.lease, checkpointFailureDiagnostic('begin', error)).catch(() => undefined);
       this.currentPhase = 'quarantined';
       throw error;
     }
@@ -91,18 +95,24 @@ export class WorkerSupervisor {
 
   private async save(suspend: boolean, interrupted: boolean): Promise<CheckpointRef> {
     this.currentPhase = 'checkpointing';
+    let stage: CheckpointFailureStage = 'begin';
     try {
       await this.options.lifecycle.beginCheckpoint(this.options.lease);
       // Runtime's barrier must terminate the whole tool/browser boundary, including detached PTYs.
+      stage = 'quiesce';
       await this.options.runtime.quiesce();
       await this.active();
+      stage = 'capture';
       const ref = await this.options.checkpoints.capture({ lease: this.options.lease, version: this.options.version, interrupted, roots: this.options.roots, guard: this.options.guard });
       await this.active();
+      stage = 'backup';
       await this.options.lifecycle.beforeCheckpointCommit?.(this.options.lease, ref);
       await this.active();
+      stage = 'commit';
       await this.options.lifecycle.commitCheckpoint(this.options.lease, ref);
       this.latest = ref;
       if (suspend) {
+        stage = 'suspend';
         await this.active();
         await this.options.lifecycle.finishSuspend(this.options.lease, ref.id);
         // Only a successful authoritative commit + suspend transition permits normal deletion.
@@ -112,6 +122,7 @@ export class WorkerSupervisor {
         }
         this.currentPhase = 'suspended';
       } else {
+        stage = 'restart';
         await this.active();
         await this.options.runtime.start(this.options.lease, this.options.version);
         await this.active();
@@ -119,9 +130,9 @@ export class WorkerSupervisor {
       }
       return ref;
     } catch (error) {
-      this.currentPhase = 'quarantined';
       // A failed save/commit preserves the CVM and state. No destroy in a finally block.
-      await this.options.lifecycle.checkpointFailed?.(this.options.lease).catch(() => undefined);
+      await this.options.lifecycle.checkpointFailed?.(this.options.lease, checkpointFailureDiagnostic(stage, error)).catch(() => undefined);
+      this.currentPhase = 'quarantined';
       throw error;
     }
   }

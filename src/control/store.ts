@@ -10,6 +10,7 @@ import { AuthorityLedger } from './authority.ts';
 import { SqlitePoolInventory, poolWorkerTransition } from './pool-inventory.ts';
 import type { BackupReceipt } from '../backup/restic.ts';
 import type { WorkerRpcAction } from '../worker/rpc.ts';
+import { validateCheckpointFailureDiagnostic, type CheckpointFailureDiagnostic } from '../worker/checkpoint-diagnostics.ts';
 
 type Row = Record<string, string | number | null>;
 export type ThreadStatus = 'suspended' | 'active' | 'checkpointing' | 'interrupted' | 'deleting' | 'deleted';
@@ -41,6 +42,7 @@ CREATE TABLE IF NOT EXISTS leases(thread TEXT PRIMARY KEY REFERENCES threads(id)
 CREATE TABLE IF NOT EXISTS worker_bindings(worker TEXT PRIMARY KEY REFERENCES workers(id),tenant TEXT NOT NULL,thread TEXT NOT NULL REFERENCES threads(id),generation INTEGER NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS worker_enrollments(worker TEXT PRIMARY KEY REFERENCES workers(id),lease TEXT NOT NULL,checkpoint TEXT) STRICT;
 CREATE TABLE IF NOT EXISTS worker_suspensions(worker TEXT PRIMARY KEY REFERENCES workers(id),lease TEXT NOT NULL,checkpoint TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS worker_checkpoint_failures(worker TEXT PRIMARY KEY REFERENCES workers(id),tenant TEXT NOT NULL,thread TEXT NOT NULL,generation INTEGER NOT NULL,epoch TEXT NOT NULL,stage TEXT NOT NULL,code TEXT NOT NULL,recorded INTEGER NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS worker_rpc_capabilities(hash TEXT PRIMARY KEY,worker TEXT NOT NULL REFERENCES workers(id),action TEXT NOT NULL,lease TEXT NOT NULL,expires INTEGER NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,tenant TEXT NOT NULL,thread TEXT NOT NULL REFERENCES threads(id),request_key TEXT NOT NULL,digest TEXT NOT NULL,content_ref TEXT NOT NULL,status TEXT NOT NULL,created INTEGER NOT NULL,UNIQUE(tenant,thread,request_key)) STRICT;
 CREATE INDEX IF NOT EXISTS message_dispatch ON messages(thread,status,created);
@@ -372,9 +374,24 @@ export class ControlStore {
       this.db.prepare('UPDATE threads SET checkpoint=?,status=?,needs_checkpoint=0,last_activity=? WHERE id=?').run(checkpoint.id, 'active', this.clock.now(), lease.threadId);
     });
   }
-  checkpointFailed(lease: Lease): void {
+  checkpointFailure(lease: Lease): (CheckpointFailureDiagnostic & { recordedAt: number }) | undefined {
+    this.assertWorkerBinding(lease);
+    const row = this.one('SELECT stage,code,recorded FROM worker_checkpoint_failures WHERE worker=? AND tenant=? AND thread=? AND generation=? AND epoch=?', lease.workerId, lease.tenantId, lease.threadId, lease.generation, lease.epoch);
+    if (!row) return undefined;
+    const diagnostic = validateCheckpointFailureDiagnostic({ stage: row.stage, code: row.code }), recordedAt = Number(row.recorded);
+    invariant(Number.isSafeInteger(recordedAt) && recordedAt >= 0, 'CHECKPOINT_DIAGNOSTIC', 'Invalid checkpoint diagnostic timestamp.');
+    return { ...diagnostic, recordedAt };
+  }
+  checkpointFailed(lease: Lease, diagnostic?: unknown): void {
     this.tx(() => {
       this.assertLease(lease);
+      if (diagnostic !== undefined) {
+        this.assertWorkerBinding(lease);
+        const safe = validateCheckpointFailureDiagnostic(diagnostic), now = this.clock.now();
+        invariant(Number.isSafeInteger(now) && now >= 0, 'CHECKPOINT_DIAGNOSTIC', 'Invalid checkpoint diagnostic timestamp.');
+        // Keep the first causal failure, including when outer cleanup reports no reason.
+        this.db.prepare('INSERT OR IGNORE INTO worker_checkpoint_failures VALUES (?,?,?,?,?,?,?,?)').run(lease.workerId, lease.tenantId, lease.threadId, lease.generation, lease.epoch, safe.stage, safe.code, now);
+      }
       // Keep admission closed and preserve this worker for retry/operator recovery.
       this.db.prepare("UPDATE workers SET status='quarantined' WHERE id=?").run(lease.workerId);
       this.db.prepare("UPDATE threads SET status='checkpointing' WHERE id=?").run(lease.threadId);

@@ -174,6 +174,31 @@ test('failed save preserves worker and admission barrier', t => {
   assert.throws(() => f.store.recordWorkerDestroyed(lease.workerId), /leased worker/);
 });
 
+test('first checkpoint diagnostic survives quarantine, duplicate reports and database reopen', t => {
+  const f = fixture(t); f.worker('diagnostic-worker'); const lease = f.store.allocate(f.scope);
+  assert.equal(f.store.checkpointFailure(lease), undefined);
+  const diagnostic = { stage: 'quiesce', code: 'RUNTIME_STOP_FORCED' };
+  f.store.beginCheckpoint(lease); f.store.checkpointFailed(lease, diagnostic);
+  f.store.checkpointFailed(lease); f.store.checkpointFailed(lease, { stage: 'commit', code: 'UNKNOWN' }); f.reopen();
+  assert.deepEqual(f.store.checkpointFailure(lease), { ...diagnostic, recordedAt: 1000 });
+  assert.equal(f.store.workerStatus(lease.workerId), 'quarantined');
+  assert.throws(() => f.store.checkpointFailure({ ...lease, tenantId: 'other' }), { code: 'WORKER_ENROLLMENT_MISMATCH' });
+});
+
+test('invalid, expired and deleted checkpoint diagnostics cannot alter durable state', t => {
+  const f = fixture(t); f.worker('diagnostic-worker'); const lease = f.store.allocate(f.scope, 1000);
+  const diagnostic = { stage: 'capture', code: 'UNKNOWN' };
+  for (const value of [{ ...diagnostic, code: 'AWS_SECRET_SYNTHETIC' }, { ...diagnostic, message: 'private' }]) {
+    assert.throws(() => f.store.checkpointFailed(lease, value), { code: 'CHECKPOINT_DIAGNOSTIC' });
+    assert.equal(f.store.workerStatus(lease.workerId), 'leased'); assert.equal(f.store.checkpointFailure(lease), undefined);
+  }
+  assert.throws(() => f.store.checkpointFailed({ ...lease, generation: 2 }, diagnostic), { code: 'STALE_LEASE' });
+  f.advance(1001); assert.throws(() => f.store.checkpointFailed(lease, diagnostic), { code: 'STALE_LEASE' });
+  assert.equal(f.store.checkpointFailure(lease), undefined);
+  f.store.beginDeletion(f.scope); assert.throws(() => f.store.checkpointFailed(lease, diagnostic), { code: 'THREAD_DELETED' });
+  assert.equal(f.store.checkpointFailure(lease), undefined);
+});
+
 test('expired generations and capabilities fail after a new allocation', t => {
   const f = fixture(t); f.worker(); f.worker(); const lease = f.store.allocate(f.scope, 1000);
   f.store.bindAssignment(lease, 'assignment-a');
