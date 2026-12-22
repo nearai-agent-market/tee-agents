@@ -109,6 +109,7 @@ function parseStream(text: string, request: ValidatedChat, limits: InferenceLimi
   let terminal = false;
   let done = false;
   let responseUsage: ReturnType<typeof usage> | undefined;
+  let finalUsage = false;
   let hasRefusal = false;
   const tools = new Map<number, ToolFragment>();
   let data: string[] = [];
@@ -118,7 +119,7 @@ function parseStream(text: string, request: ValidatedChat, limits: InferenceLimi
     data = [];
     requireInference(!done, 'INFERENCE_RESPONSE');
     if (payload === '[DONE]') {
-      requireInference(terminal && responseUsage, 'INFERENCE_RESPONSE');
+      requireInference(terminal && responseUsage && finalUsage, 'INFERENCE_RESPONSE');
       done = true;
       return;
     }
@@ -128,11 +129,19 @@ function parseStream(text: string, request: ValidatedChat, limits: InferenceLimi
     requireInference(chunk.id === id, 'INFERENCE_RESPONSE');
     const choices = chunk.choices as unknown[];
     if (chunk.usage !== undefined && chunk.usage !== null) {
-      requireInference(responseUsage === undefined, 'INFERENCE_RESPONSE');
-      responseUsage = usage(chunk.usage, request, limits);
+      const next = usage(chunk.usage, request, limits);
+      // Some providers include cumulative usage with each delta. Validate every
+      // observation without letting an earlier progress count stand in for the final total.
+      if (responseUsage) {
+        requireInference(next.totalTokens - next.completionTokens === responseUsage.totalTokens - responseUsage.completionTokens
+          && next.completionTokens >= responseUsage.completionTokens, 'INFERENCE_RESPONSE');
+        if (finalUsage) requireInference(next.completionTokens === responseUsage.completionTokens && next.totalTokens === responseUsage.totalTokens, 'INFERENCE_RESPONSE');
+      }
+      responseUsage = next;
     }
     if (choices.length === 0) {
       requireInference(terminal && chunk.usage !== undefined && chunk.usage !== null, 'INFERENCE_RESPONSE');
+      finalUsage = true;
       return;
     }
     requireInference(!terminal && object(choices[0]) && choices[0].index === 0 && object(choices[0].delta), 'INFERENCE_RESPONSE');
@@ -160,6 +169,7 @@ function parseStream(text: string, request: ValidatedChat, limits: InferenceLimi
       requireInference([...tools.keys()].every((key, index) => key === index), 'INFERENCE_RESPONSE');
       finish(choice.finish_reason, [...tools.values()], request, hasRefusal);
       terminal = true;
+      finalUsage = chunk.usage !== undefined && chunk.usage !== null;
     }
   };
   for (const line of text.split(/\r\n|\n|\r/)) {
@@ -172,7 +182,7 @@ function parseStream(text: string, request: ValidatedChat, limits: InferenceLimi
     if (field === 'data') data.push(value);
     else requireInference(field === 'event' && value === 'message', 'INFERENCE_RESPONSE');
   }
-  requireInference(data.length === 0 && done && terminal && id && responseUsage, 'INFERENCE_RESPONSE');
+  requireInference(data.length === 0 && done && terminal && id && responseUsage && finalUsage, 'INFERENCE_RESPONSE');
   return { id, ...responseUsage };
 }
 
