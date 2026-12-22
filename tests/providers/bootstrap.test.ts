@@ -36,7 +36,7 @@ function memoryJournal(): BootstrapJournal & { records: Map<string, BootstrapRec
 function fixture(patch: Partial<PhalaWorkerBootstrapOptions> = {}) {
   const journal = memoryJournal(); const sent: string[] = []; let health: BootstrapObservation | null = null;
   const api: PhalaBootstrapApi = {
-    async inspect() { return { ...target, environmentKeys: keys }; }, async encryptionKey() { return evidence(); },
+    async inspect() { return { ...target, environmentKeys: keys, readyForEnvironmentUpdate: true }; }, async encryptionKey() { return evidence(); },
     async updateEnvironment(_id, encrypted) { assert.equal(journal.records.get(target.workerId)?.phase, 'submitting'); sent.push(encrypted); },
   };
   const options: PhalaWorkerBootstrapOptions = {
@@ -75,6 +75,33 @@ test('lost mutation response and controller restart never repeat the update', as
   assert.equal((await restart.ensure(target)).phase, 'ready'); assert.equal(updates, 1);
 });
 
+test('initial boot waits without submitting and resumes the same durable configuration', async () => {
+  const f = fixture(); let keyReads = 0;
+  f.api.inspect = async () => ({ ...target, environmentKeys: keys, readyForEnvironmentUpdate: false });
+  f.api.encryptionKey = async () => { keyReads++; return evidence(); };
+  await assert.rejects(new PhalaWorkerBootstrap(f.options).ensure(target), { code: 'BOOTSTRAP_NOT_READY' });
+  assert.equal(f.sent.length, 0); assert.equal(keyReads, 0);
+  const pending = structuredClone(f.journal.records.get(target.workerId)!);
+  assert.equal(pending.phase, 'prepared');
+  f.api.inspect = async () => ({ ...target, environmentKeys: keys, readyForEnvironmentUpdate: true });
+  const submitted = await new PhalaWorkerBootstrap(f.options).ensure(target);
+  assert.equal(submitted.phase, 'submitted'); assert.equal(submitted.bootstrapId, pending.bootstrapId);
+  assert.equal(submitted.environmentDigest, pending.environmentDigest); assert.equal(f.sent.length, 1);
+  // A subsequent management operation must not disable observation or cause a resend.
+  f.api.inspect = async () => ({ ...target, environmentKeys: keys, readyForEnvironmentUpdate: false });
+  f.ready(submitted.bootstrapId);
+  assert.equal((await new PhalaWorkerBootstrap(f.options).ensure(target)).phase, 'ready');
+  assert.equal(f.sent.length, 1);
+});
+
+test('management state is checked immediately before the sole environment update', async () => {
+  const f = fixture(); let reads = 0;
+  f.api.inspect = async () => ({ ...target, environmentKeys: keys, readyForEnvironmentUpdate: ++reads === 1 });
+  await assert.rejects(new PhalaWorkerBootstrap(f.options).ensure(target), { code: 'BOOTSTRAP_NOT_READY' });
+  assert.equal(reads, 2); assert.equal(f.sent.length, 0);
+  assert.equal(f.journal.records.get(target.workerId)?.phase, 'prepared');
+});
+
 test('legacy, stale, future, wrong-app and unapproved-signer key evidence fail before mutation', async () => {
   const valid = evidence();
   const invalid = [
@@ -96,7 +123,7 @@ test('legacy, stale, future, wrong-app and unapproved-signer key evidence fail b
 test('cloud target identity, compose and immutable allowlist are checked again immediately before update', async () => {
   for (const change of [{ workerId: '650e8400e29b41d4a716446655440000' }, { appId: 'ff'.repeat(20) }, { composeHash: '00'.repeat(32) }, { environmentKeys: [...keys, 'EXTRA'] }]) {
     const f = fixture(); let reads = 0;
-    f.api.inspect = async () => ({ ...target, environmentKeys: keys, ...(reads++ === 0 ? {} : change) });
+    f.api.inspect = async () => ({ ...target, environmentKeys: keys, readyForEnvironmentUpdate: true, ...(reads++ === 0 ? {} : change) });
     await assert.rejects(new PhalaWorkerBootstrap(f.options).ensure(target), { code: 'BOOTSTRAP_TARGET' }); assert.equal(f.sent.length, 0);
   }
 });
@@ -144,7 +171,7 @@ test('bounded cancellation never starts a mutation after an abandoned read', asy
   const f = fixture({ timeoutMs: 20 });
   let release!: () => void;
   const pending = new Promise<void>(resolve => { release = resolve; });
-  f.api.inspect = async () => { await pending; return { ...target, environmentKeys: keys }; };
+  f.api.inspect = async () => { await pending; return { ...target, environmentKeys: keys, readyForEnvironmentUpdate: true }; };
   const keepAlive = setTimeout(() => {}, 500);
   try { await assert.rejects(new PhalaWorkerBootstrap(f.options).ensure(target), { code: 'BOOTSTRAP_CANCELLED' }); }
   finally { clearTimeout(keepAlive); release(); }
@@ -212,4 +239,21 @@ test('official SDK adapter preserves signed key evidence and sends encrypted-env
   let failures = 0; globalThis.fetch = async () => { failures++; return Response.json({ private: 'synthetic-secret-error' }, { status: 503 }); };
   await assert.rejects(api.updateEnvironment(target.workerId, 'abcdef', AbortSignal.timeout(1000)), error => error instanceof Error && !error.message.includes('synthetic-secret-error'));
   assert.equal(failures, 1);
+});
+
+test('official management adapter permits sealed update only after completed running state', async t => {
+  let state: { status: string; in_progress?: boolean } = { status: 'processing', in_progress: true };
+  t.mock.method(globalThis, 'fetch', async (_input: unknown, init?: RequestInit) => {
+    assert.equal(init?.method, 'GET');
+    return Response.json({ id: 'opaque-worker', vm_uuid: target.workerId, app_id: target.appId,
+      compose_hash: target.composeHash, compose_file: JSON.stringify({ allowed_envs: keys }),
+      name: 'synthetic-worker', resource: { memory_in_mb: 4096 }, gateway: {}, ...state });
+  });
+  const api = createPhalaBootstrapApi({ apiKey: 'synthetic-test-key', workspace: 'synthetic-workspace' });
+  for (const candidate of [{ status: 'processing', in_progress: true }, { status: 'running', in_progress: true }, { status: 'stopped', in_progress: false }, { status: 'running' }, { status: 'running', in_progress: false }]) {
+    state = candidate;
+    const observed = await api.inspect(target.workerId, AbortSignal.timeout(1000));
+    assert.equal(observed.readyForEnvironmentUpdate, candidate.status === 'running' && candidate.in_progress === false);
+    assert.equal(observed.workerId, target.workerId);
+  }
 });

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { mkdir, open, realpath, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
-import { encryptEnvVars, getAppEnvEncryptPubKey, getCvmInfo, updateCvmEnvs, verifyEnvEncryptPublicKey, verifyEnvEncryptPublicKeyLegacy, type EnvVar } from '@phala/cloud';
+import { CvmInfoDetailV20261111Schema, encryptEnvVars, getAppEnvEncryptPubKey, updateCvmEnvs, verifyEnvEncryptPublicKey, verifyEnvEncryptPublicKeyLegacy, type EnvVar } from '@phala/cloud';
 import { invariant, PlatformError } from '../core/errors.ts';
 import { identifier, positiveInteger } from '../core/validate.ts';
 import { hex, object } from './attestation.ts';
@@ -12,7 +12,11 @@ import { canonicalManagementId, managementIdFromRow } from './phala-identity.ts'
 export const BOOTSTRAP_ID_ENV = 'TEE_BOOTSTRAP_ID';
 export type BootstrapKeyEvidence = 'timestamp-v1' | 'legacy-pinned-root';
 export interface BootstrapWorker { workerId: string; appId: string; composeHash: string }
-export interface BootstrapTarget extends BootstrapWorker { environmentKeys: readonly string[] }
+export interface BootstrapTarget extends BootstrapWorker {
+  environmentKeys: readonly string[];
+  /** Management metadata only. This never substitutes for verified guest readiness. */
+  readyForEnvironmentUpdate: boolean;
+}
 export interface BootstrapObservation extends BootstrapWorker { instanceId: string; bootstrapId: string; environmentDigest: string }
 /** Injectable test seam. The production implementation uses the logging-isolated official SDK. */
 export interface PhalaBootstrapApi {
@@ -30,11 +34,14 @@ export function createPhalaBootstrapApi(options: { apiKey: string; workspace: st
   }
   return {
     inspect(workerId, signal) { return call(async () => {
-      const row = object(await getCvmInfo(client(signal), { uuid: canonicalManagementId(workerId), include_compose: true }));
+      // Retain explicit management state: the official schema defaults an absent
+      // in_progress to false, which is not evidence that initial boot completed.
+      const received = object(await client(signal).get(`/cvms/${canonicalManagementId(workerId)}`, { params: { include_compose: true } }));
+      const row = object(CvmInfoDetailV20261111Schema.parse(received));
       let raw = row.compose_file;
       if (typeof raw === 'string') { invariant(Buffer.byteLength(raw) <= 1024 * 1024, 'BOOTSTRAP_TARGET', 'Cloud compose metadata is too large.'); raw = JSON.parse(raw); }
       const compose = object(raw);
-      return { workerId: managementIdFromRow(row), appId: hex(row.app_id, 20), composeHash: hex(row.compose_hash, 32), environmentKeys: environmentKeys(compose.allowed_envs) };
+      return { workerId: managementIdFromRow(row), appId: hex(row.app_id, 20), composeHash: hex(row.compose_hash, 32), environmentKeys: environmentKeys(compose.allowed_envs), readyForEnvironmentUpdate: received.status === 'running' && received.in_progress === false };
     }); },
     // Raw mode preserves timestamp-protected fields if available. The caller's
     // explicit evidence policy decides which vendor signature contract to use.
@@ -191,9 +198,10 @@ export class PhalaWorkerBootstrap {
     }).finally(() => this.#pending.delete(target.workerId));
     this.#pending.set(target.workerId, { target, result }); return result;
   }
-  async #assertTarget(target: BootstrapWorker, signal: AbortSignal): Promise<void> {
+  async #assertTarget(target: BootstrapWorker, signal: AbortSignal): Promise<BootstrapTarget> {
     const found = await bounded(signal, () => this.#options.api.inspect(target.workerId, signal));
     invariant(sameWorker(worker(found), target) && JSON.stringify(environmentKeys(found.environmentKeys)) === JSON.stringify(this.#keys), 'BOOTSTRAP_TARGET', 'Worker identity, approved compose or initial environment allowlist differs.');
+    return found;
   }
   async #ensure(target: BootstrapWorker, signal: AbortSignal): Promise<BootstrapResult> {
     const { api, journal } = this.#options;
@@ -207,13 +215,16 @@ export class PhalaWorkerBootstrap {
     const environmentDigest = fingerprint(full);
     if (record) invariant(record.environmentDigest === environmentDigest, 'BOOTSTRAP_CONFLICT', 'A worker bootstrap cannot replace an earlier configuration.');
     else { record = { format: 1, ...target, bootstrapId, environmentDigest, policyDigest: this.#policyDigest, phase: 'prepared' }; await journal.put(record); }
-    await this.#assertTarget(target, signal);
+    const inspected = await this.#assertTarget(target, signal);
     if (record.phase === 'prepared') {
+      invariant(inspected.readyForEnvironmentUpdate === true, 'BOOTSTRAP_NOT_READY', 'Wait for the initial worker management operation to finish before sealed bootstrap.', 503);
       const evidence = await bounded(signal, () => api.encryptionKey(target.appId, signal));
       const key = verifiedBootstrapEncryptionKey(evidence, target.appId, this.#options.pinnedKmsSigningKey, this.#options.keyEvidence);
       const encrypted = await bounded(signal, () => encryptEnvVars(full, key));
       // Recheck target and key freshness immediately before the sole mutation.
-      await this.#assertTarget(target, signal); verifiedBootstrapEncryptionKey(evidence, target.appId, this.#options.pinnedKmsSigningKey, this.#options.keyEvidence);
+      const final = await this.#assertTarget(target, signal);
+      invariant(final.readyForEnvironmentUpdate === true, 'BOOTSTRAP_NOT_READY', 'Worker management state changed before sealed bootstrap.', 503);
+      verifiedBootstrapEncryptionKey(evidence, target.appId, this.#options.pinnedKmsSigningKey, this.#options.keyEvidence);
       record = { ...record, phase: 'submitting' }; await journal.put(record);
       try { await bounded(signal, () => api.updateEnvironment(target.workerId, encrypted, signal)); }
       catch { return { workerId: target.workerId, bootstrapId, environmentDigest: record.environmentDigest, phase: 'uncertain' }; }
