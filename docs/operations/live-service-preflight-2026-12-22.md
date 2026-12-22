@@ -3,6 +3,34 @@
 These are separate, bounded interoperability checks. They do not establish an
 end-to-end agent session, session recovery or 50-session readiness.
 
+## Latest functional result and retained resources
+
+A later public-fixture test admitted two simultaneous turns on distinct verified
+Phala workers. Both were interrupted before a checkpoint was committed. Neither
+turn was replayed, and fresh-worker continuation was not attempted. The failed
+checkpoint guard retained both assigned workers, their control CVM and their
+backup CVM: four retained resources in total. This is a failed functional test,
+not successful concurrency or recovery acceptance.
+
+The first graceful shutdown of the retained control CVM had an uncertain
+outcome during management API throttling. Later exact reads showed it running
+and idle. A separately journaled graceful shutdown, guarded by fresh verified
+draining, zero-active-work and exact identity/operation checks, was accepted.
+The original uncertainty record was retained. At 23:25 UTC, all four CVMs were
+independently confirmed stopped with no operation in progress and unchanged
+disk identities. Their 80 GB of disks remain retained; the cleanup timers were
+stopped only after final confirmation. No CVM was deleted or restarted, and
+retained bytes do not establish checkpoint recovery.
+
+The local cross-service integration subsequently passed two parallel OpenCode
+sessions and continuation on a fresh worker, including real TLS transfers and
+restic backup/restore. Its cloud provider, attestation and inference were
+synthetic. Commit `f96bbd6` passed 745 tests with zero skips, type checking, build
+and publication scanning. Updated control and worker supervisor images have
+been built, audited against that commit and published to a temporary registry
+with anonymously verified immutable digests; they have not been deployed.
+The untrusted runtime image was not rebuilt.
+
 ## Control service on Phala
 
 At 20:46 UTC, a fresh control CVM passed native TLS, fresh full vendor
@@ -61,6 +89,65 @@ complete running GPU engine or establish model-weight provenance. Those trust
 scope limitations remain explicit. This check also does not establish model
 capacity, concurrent inference, OpenCode integration or inference inside the
 deployed control service.
+
+### Streaming interoperability
+
+An independent local OpenCode run using the real NEAR adapter received four
+HTTP 200 SSE responses. Each failed production response parsing before any
+receipt was verified or model output was released. The local turn did not
+complete. This diagnostic is separate from the retained cloud sessions and
+does not establish the cause of their checkpoint failures.
+
+A fresh, one-request public format probe then captured a bounded decrypted
+stream privately before the unchanged parser. It contained cumulative usage
+updates across content/tool chunks, followed by terminal and final usage. The
+previous parser accepted only one non-null usage record and rejected this
+format. The fix in `cbce400` requires fixed prompt counts, nondecreasing
+completion counts, valid totals and token bounds on every update, and final
+usage on the terminal chunk or a subsequent empty-choice chunk. Repeated final
+counts must agree. Original bytes and provider receipt gates are unchanged.
+
+The captured stream now passes the parser offline with byte-identical output;
+this is not a new inference call or a verified completion receipt. All 110
+inference tests pass, including 21 cumulative-usage regressions and receipt
+failure checks. Subsequent independent live probes fail before the SDK returns
+a response, with the finite official error code
+`provenance.image_request_failed`. No verified receipt or model output was
+obtained from those probes. At 22:57 UTC, a separate read of the required public GitHub image-attestation
+endpoint returned HTTP 403 with zero remaining unauthenticated requests. The
+outer SDK error alone did not expose that HTTP status. The production gateway
+now supports a separate private GitHub credential through both official SDK
+provenance helpers, with unchanged deployment, TCB, GPU, TLS, E2EE and receipt
+requirements. It is not exposed to agents, model requests or evidence.
+
+At 23:07 UTC, a fresh public SSE request passed the complete production
+verification path using authenticated provenance: one fetch, one provider TEE
+receipt, 83 completion tokens, 461 total tokens and 8,404 original response bytes
+in approximately 15 seconds. The stream had cumulative usage updates; no tool
+executed in this isolated format probe. The output was discarded after
+verification. This establishes live streaming interoperability for that request,
+not a confidential agent-runtime deployment.
+
+A subsequent actual local OpenCode turn received four independently verified
+responses (17,473 total tokens and 1,122 completion tokens). It did not complete,
+reached the diagnostic's four-request ceiling and then timed out. The runtime
+was quiesced and its owned containers/network were confirmed removed. This is
+a failed local agent-turn test, separate from the retained cloud test; no fresh
+worker recovery or 50-session success is inferred. A distinct five-request probe
+also reached its cap after the agent tried unavailable Python and successfully
+fell back to Node.js; its failed result and cleanup evidence remain recorded.
+
+At 23:24 UTC, a fresh diagnostic explicitly identified Node.js as the available
+shell runtime. It completed in 59.122 seconds with four verified responses,
+18,560 total tokens and 1,108 completion tokens. Independent offline checks
+confirmed all three regular workspace files, successful write/read-back order,
+the ownership finding in the report and JSON verdict, the continuity file, and
+both required markers in the final assistant text. Both shell actions exited
+successfully. Runtime quiescence, gateway settlement and owned container/network
+cleanup were confirmed. This is actual local OpenCode/live verified NEAR/tools
+interoperability; it does not prove a TEE-hosted agent turn, durable checkpoint,
+cloud recovery, Market workflow or concurrent-session acceptance. Verification
+has not been weakened, and no provider fallback has been enabled.
 
 ## Temporary cloud storage
 

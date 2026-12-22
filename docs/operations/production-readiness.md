@@ -21,7 +21,40 @@ committed; fresh-worker recovery was therefore not attempted. The failed
 checkpoint guard retained the assigned workers and their control/storage
 dependencies. This is a failed functional test, not successful concurrency or
 recovery acceptance. The interruption timing matched a configured two-minute
-boundary, but timing alone does not establish the failure's cause.
+boundary, but timing alone does not establish the failure's cause. Neither turn
+was replayed. All four CVMs were subsequently confirmed stopped with their
+80 GB of disks retained: two assigned workers, their control service and their
+backup service. No recovery of the failed checkpoints is claimed. The original
+control shutdown remained uncertain; a separately journaled graceful shutdown
+was accepted after fresh ownership, idle-state and zero-active-work checks.
+Neither request permits restarting or deleting the retained resources.
+
+The latest local cross-service integration passed two parallel OpenCode sessions,
+fresh-worker continuation and real restic backup/restore. Its cloud provider,
+attestation and inference remain synthetic. Commit `f96bbd6` also passed 745
+tests with zero skips, type checking, build and the publication scan. Updated
+control and worker supervisor images are built and available by verified
+immutable registry digests but have not been deployed. These results do not
+replace the failed cloud session test.
+
+An independent local OpenCode/NEAR diagnostic received four HTTP 200 SSE
+responses, all rejected before receipt verification. A separate public format
+probe exposed cumulative usage updates that the parser did not support. The
+parser now accepts bounded, monotonic cumulative usage with a required final
+count; the captured stream passes offline without changing its bytes. Earlier
+fresh probes failed before returning a response with the official
+SDK code `provenance.image_request_failed`. A read of the required public GitHub
+endpoint then confirmed HTTP 403 with exhausted unauthenticated quota. The
+trusted gateway now supports the SDK's authenticated provenance reads without
+changing verification policy. A new live public SSE request passed provenance,
+parser and provider TEE receipt checks. A subsequent local OpenCode turn received
+four verified responses but did not complete before its diagnostic request cap.
+A later fresh diagnostic completed in about 59 seconds with four verified
+responses. Independent offline checks confirmed the three requested workspace
+files, successful read-backs and the expected final-answer markers; local
+cleanup passed. This proves local OpenCode/live NEAR interoperability. Live
+cloud agent completion, fresh-worker recovery and 50-session acceptance remain
+unproven.
 
 ## Implemented code and remaining composition
 
