@@ -83,6 +83,7 @@ export function createControlBootstrap(options: ControlBootstrapOptions, atteste
   const deletionGuard = (scope: ThreadScope): OperationGuard => ({ signal: lifetime.signal, assertActive: async () => {
     lifetime.signal.throwIfAborted();
     invariant(store.authority.contains(scope) && store.getThread(scope).status === 'deleting', 'DELETE_NOT_STARTED', 'Deletion is not terminal.');
+    store.assertDeletionSafe(scope);
   } });
   const uploadGuard = (lease: Lease, checkpoint: CheckpointRef): OperationGuard => guard(lease, () => {
     const thread = store.getThread(lease);

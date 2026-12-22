@@ -13,6 +13,14 @@ import type { ThreadRunnerOptions, WorkerContext, WorkerResources } from '../../
 const version: RuntimeVersion = { packageDigest: `sha256:${'a'.repeat(64)}`, imageDigest: `sha256:${'b'.repeat(64)}`, runtimeVersion: '2.6.7', stateFormat: 1 };
 function deferred() { let resolve!: () => void; const promise = new Promise<void>(done => { resolve = done; }); return { promise, resolve }; }
 
+test('direct local cleanup preserves a tombstoned unresolved effect before runtime, provider or content cleanup', async t => {
+  const f = await fixture(t); f.worker('worker-effect'); const lease = f.store.allocate(f.scope); f.store.bindAssignment(f.scope, 'assignment-effect');
+  const intent = f.store.prepareOutbox(lease, 'submit', 'effect', 'payload-effect'); f.store.transitionOutbox(lease, intent.id, 'sending');
+  f.store.authority.tombstone(f.scope); f.reopen();
+  await assert.rejects(f.runner().removeContent(f.scope, lease.workerId), { code: 'DELETION_RECONCILIATION_REQUIRED' });
+  assert.deepEqual(f.events, []); assert.equal(f.store.outboxStatus(f.scope, intent.id), 'sending');
+});
+
 async function fixture(t: TestContext) {
   const directory = await mkdtemp(join(tmpdir(), 'tee-coordinator-'));
   let now = 1000;

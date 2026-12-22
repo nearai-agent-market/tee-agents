@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS capabilities(hash TEXT PRIMARY KEY,tenant TEXT NOT NU
 CREATE TABLE IF NOT EXISTS assignments(id TEXT PRIMARY KEY,tenant TEXT NOT NULL,thread TEXT NOT NULL UNIQUE REFERENCES threads(id)) STRICT;
 CREATE TABLE IF NOT EXISTS assignment_bindings(thread TEXT PRIMARY KEY REFERENCES threads(id),tenant TEXT NOT NULL,deployment TEXT NOT NULL REFERENCES deployments(id),assignment TEXT NOT NULL UNIQUE REFERENCES assignments(id),approval_id TEXT NOT NULL,approval_digest TEXT NOT NULL,created INTEGER NOT NULL,UNIQUE(tenant,approval_id)) STRICT;
 CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY,tenant TEXT NOT NULL,thread TEXT NOT NULL,assignment TEXT NOT NULL,kind TEXT NOT NULL,request_key TEXT NOT NULL,payload_ref TEXT NOT NULL,status TEXT NOT NULL,UNIQUE(tenant,thread,kind,request_key)) STRICT;
+CREATE INDEX IF NOT EXISTS outbox_thread_status ON outbox(tenant,thread,status);
 CREATE TABLE IF NOT EXISTS outbox_reconciliations(id TEXT PRIMARY KEY REFERENCES outbox(id),proof_ref TEXT NOT NULL,outcome TEXT NOT NULL,created INTEGER NOT NULL) STRICT;
 `;
 
@@ -263,6 +264,7 @@ export class ControlStore {
   }
   assertDeletedWorker(lease: Lease): void {
     this.assertWorkerBinding(lease); const thread = this.getThread(lease);
+    this.assertDeletionSafe(lease);
     invariant(this.authority.contains(lease) && ['deleting', 'deleted'].includes(thread.status) && ['destroy_pending', 'destroyed'].includes(this.workerStatus(lease.workerId) ?? '') && !this.one('SELECT thread FROM leases WHERE worker=?', lease.workerId), 'DELETION_UNCONFIRMED', 'Worker has no terminal deletion authorization.');
   }
   renew(lease: Lease, ttlMs = 60_000): Lease {
@@ -563,25 +565,44 @@ export class ControlStore {
     });
   }
   beginDeletion(scope: ThreadScope): { workerId: string | null } {
-    const thread = this.getThread(scope);
-    this.authority.tombstone(scope); // Durable before metadata mutation; survives older DB restore.
-    this.applyDeletion(scope);
-    return { workerId: thread.workerId };
+    return this.tx(() => {
+      const thread = this.getThread(scope);
+      // The same write transaction excludes an outbox claim between this guard
+      // and the terminal lease fence. Rejection must not create a tombstone.
+      this.assertDeletionSafe(scope);
+      this.authority.tombstone(scope); // Durable before metadata mutation; survives older DB restore.
+      this.applyDeletionMetadata(scope);
+      return { workerId: thread.workerId };
+    });
+  }
+  private hasUnresolvedExternalEffects(scope: ThreadScope): boolean {
+    return Boolean(this.one(`SELECT o.id FROM outbox o LEFT JOIN outbox_reconciliations r ON r.id=o.id
+      WHERE o.tenant=? AND o.thread=? AND NOT (o.status IN ('pending','completed') OR (o.status='cancelled' AND r.id IS NOT NULL AND r.outcome='cancelled')) LIMIT 1`, scope.tenantId, scope.threadId));
+  }
+  /** Does not cancel or reconcile effects. Queued work has not crossed the durable sending fence. */
+  assertDeletionSafe(scope: ThreadScope): void {
+    this.getThread(scope);
+    invariant(!this.hasUnresolvedExternalEffects(scope), 'DELETION_RECONCILIATION_REQUIRED', 'External mutation outcomes must be reconciled before thread deletion.', 409);
   }
   private applyDeletion(scope: ThreadScope): void {
-    this.tx(() => {
+    this.tx(() => this.applyDeletionMetadata(scope));
+  }
+  private applyDeletionMetadata(scope: ThreadScope): void {
       const row = this.one('SELECT worker,status FROM threads WHERE id=? AND tenant=?', scope.threadId, scope.tenantId);
       if (!row || row.status === 'deleted') return;
+      // An older database restored under an independent tombstone may contain
+      // an unresolved effect. Preserve its evidence and workers without reopening it.
+      const unresolved = this.hasUnresolvedExternalEffects(scope);
       for (const bound of this.db.prepare("SELECT b.worker FROM worker_bindings b JOIN workers w ON w.id=b.worker WHERE b.tenant=? AND b.thread=? AND w.status!='destroyed'").all(scope.tenantId, scope.threadId)) {
-        this.db.prepare("UPDATE workers SET status='destroy_pending' WHERE id=?").run(bound.worker!);
-        poolWorkerTransition(this.db, String(bound.worker), 'destroy_pending', { kind: 'terminal_delete', tombstoneId: scope.threadId });
+        this.db.prepare('UPDATE workers SET status=? WHERE id=?').run(unresolved ? 'quarantined' : 'destroy_pending', bound.worker!);
+        poolWorkerTransition(this.db, String(bound.worker), unresolved ? 'quarantined' : 'destroy_pending', unresolved ? undefined : { kind: 'terminal_delete', tombstoneId: scope.threadId });
       }
       this.db.prepare("UPDATE threads SET status='deleting',generation=generation+1,active_operations=0 WHERE id=?").run(scope.threadId);
       this.db.prepare('DELETE FROM leases WHERE thread=?').run(scope.threadId);
       this.db.prepare('DELETE FROM capabilities WHERE thread=?').run(scope.threadId);
       this.db.prepare("UPDATE messages SET status='cancelled' WHERE thread=?").run(scope.threadId);
-      this.db.prepare("UPDATE outbox SET status='cancelled' WHERE thread=? AND status!='completed'").run(scope.threadId);
-    });
+      // Retain original outbox states until safe final purge. A tombstone is not
+      // authoritative evidence that a submitted upstream mutation was cancelled.
   }
   recordWorkerDestroyed(workerId: string): void {
     identifier(workerId);
@@ -595,6 +616,7 @@ export class ControlStore {
     this.tx(() => {
       const thread = this.getThread(scope);
       invariant(this.authority.contains(scope) && thread.status === 'deleting', 'DELETE_NOT_STARTED', 'Deletion is not pending.');
+      this.assertDeletionSafe(scope);
       invariant(!this.one("SELECT w.id FROM worker_bindings b JOIN workers w ON w.id=b.worker WHERE b.tenant=? AND b.thread=? AND w.status!='destroyed'", scope.tenantId, scope.threadId), 'DELETE_PENDING', 'Worker destruction is not confirmed.');
       // Caller must remove and verify all live/backup content before this metadata-only completion.
       this.db.prepare('DELETE FROM worker_suspensions WHERE worker IN (SELECT worker FROM worker_bindings WHERE tenant=? AND thread=?)').run(scope.tenantId, scope.threadId);

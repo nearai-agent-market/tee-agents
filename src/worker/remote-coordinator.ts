@@ -226,6 +226,7 @@ export class RemoteThreadRunner {
   async removeContent(scope: ThreadScope, workerId: string | null): Promise<void> {
     const assertDeleted = () => {
       const thread = this.options.store.getThread(scope);
+      this.options.store.assertDeletionSafe(scope);
       invariant(thread.status === 'deleting' && this.options.store.authority.contains(scope), 'DELETE_NOT_STARTED', 'Deletion must be durably fenced first.');
       invariant(thread.workerId === workerId, 'WORKER_MISMATCH', 'Deletion worker differs from the fenced thread.');
     };
@@ -252,6 +253,7 @@ export class RemoteThreadRunner {
     await this.removeContent(scope, deletion.workerId);
     await this.admission.run(scope, async () => {
       if (this.options.store.getThread(scope).status === 'deleted') return;
+      this.options.store.assertDeletionSafe(scope);
       await this.options.content.removeThread(scope);
       this.options.store.completeDeletion(scope);
     });

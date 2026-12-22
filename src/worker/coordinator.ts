@@ -224,6 +224,8 @@ export class ThreadRunner {
 
   /** API adapter: caller must persist the terminal tombstone before invoking this method. */
   async removeContent(scope: ThreadScope, workerId: string | null): Promise<void> {
+    const assertSafe = () => this.options.store.assertDeletionSafe(scope);
+    assertSafe();
     const thread = this.options.store.getThread(scope);
     invariant(thread.status === 'deleting' && this.options.store.authority.contains(scope), 'DELETE_NOT_STARTED', 'Deletion must be durably fenced first.');
     invariant(thread.workerId === workerId, 'WORKER_MISMATCH', 'Deletion worker differs from the fenced thread.');
@@ -236,13 +238,14 @@ export class ThreadRunner {
     await this.run(scope, async () => {
       const workers = this.options.store.workersForThread(scope);
       for (const boundWorker of workers) {
+        assertSafe();
         await this.options.provider.destroy(boundWorker);
         this.options.store.recordWorkerDestroyed(boundWorker);
       }
-      for (const boundWorker of workers) await this.options.removeWorkerState(scope, boundWorker);
+      for (const boundWorker of workers) { assertSafe(); await this.options.removeWorkerState(scope, boundWorker); }
       // Include state whose worker was already destroyed by a prior failed cleanup attempt.
-      await this.options.removeWorkerState(scope, workerId);
-      await this.options.checkpoints.removeThread(scope);
+      assertSafe(); await this.options.removeWorkerState(scope, workerId);
+      assertSafe(); await this.options.checkpoints.removeThread(scope);
       if (session) this.forget(scope, session);
     });
   }
@@ -252,6 +255,7 @@ export class ThreadRunner {
       if (this.options.store.getThread(scope).status === 'deleted') return;
       const { workerId } = this.options.store.beginDeletion(scope);
       await this.removeContent(scope, workerId);
+      this.options.store.assertDeletionSafe(scope);
       await this.options.content.removeThread(scope);
       this.options.store.completeDeletion(scope);
     });

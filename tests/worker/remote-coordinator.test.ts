@@ -15,6 +15,14 @@ import { RemoteThreadRunner, type RemoteThreadRunnerOptions, type RemoteThreadCl
 const version: RuntimeVersion = { packageDigest: `sha256:${'a'.repeat(64)}`, imageDigest: `sha256:${'b'.repeat(64)}`, runtimeVersion: '2.6.7', stateFormat: 1 };
 function deferred() { let resolve!: () => void; const promise = new Promise<void>(done => { resolve = done; }); return { promise, resolve }; }
 
+test('direct remote cleanup preserves a tombstoned unresolved effect before transport or provider deletion', async t => {
+  const f = await fixture(t); f.worker('worker-effect'); const lease = f.store.allocate(f.scope); f.store.bindAssignment(f.scope, 'assignment-effect');
+  const intent = f.store.prepareOutbox(lease, 'submit', 'effect', 'payload-effect'); f.store.transitionOutbox(lease, intent.id, 'sending'); f.store.transitionOutbox(lease, intent.id, 'unknown');
+  f.store.authority.tombstone(f.scope); f.reopen();
+  await assert.rejects(f.runner().removeContent(f.scope, lease.workerId), { code: 'DELETION_RECONCILIATION_REQUIRED' });
+  assert.deepEqual(f.events, []); assert.equal(f.store.outboxStatus(f.scope, intent.id), 'unknown');
+});
+
 /** Real metadata, checkpoint files and RPC service; transport and runtime are explicitly synthetic. */
 async function fixture(t: TestContext) {
   const directory = await mkdtemp(join(tmpdir(), 'tee-remote-coordinator-'));

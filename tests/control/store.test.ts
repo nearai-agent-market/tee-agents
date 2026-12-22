@@ -305,6 +305,64 @@ test('lost external acknowledgment becomes unknown and cannot blindly retry', t 
   assert.equal(f.store.outboxStatus(f.scope, renamed.id), 'sending');
 });
 
+for (const status of ['pending', 'sending', 'unknown', 'completed', 'cancelled'] as const) test(`external effect ${status} retains its exact deletion decision across restart`, t => {
+  const f = fixture(t); f.worker('worker-effect'); const lease = f.store.allocate(f.scope);
+  f.store.bindAssignment(f.scope, 'assignment-effect');
+  const intent = f.store.prepareOutbox(lease, 'submit', 'effect', 'payload-effect');
+  if (status !== 'pending') f.store.transitionOutbox(lease, intent.id, 'sending');
+  if (status === 'unknown' || status === 'completed') f.store.transitionOutbox(lease, intent.id, status);
+  if (status === 'cancelled') f.store.reconcileOutbox(lease, intent.id, 'trusted-refusal-observation', 'cancelled');
+  const capability = f.store.issueCapability(lease, 'market', 30_000, 'assignment-effect');
+  const blocked = status === 'sending' || status === 'unknown';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    f.reopen(); assert.equal(f.store.outboxStatus(f.scope, intent.id), status);
+    if (blocked) {
+      assert.throws(() => f.store.beginDeletion(f.scope), { code: 'DELETION_RECONCILIATION_REQUIRED', status: 409 });
+      assert.equal(f.store.authority.contains(f.scope), false); assert.equal(f.store.getThread(f.scope).status, 'active');
+      assert.equal(f.store.workerStatus(lease.workerId), 'leased'); assert.equal(f.store.authenticateCapability(capability, 'market').lease.workerId, lease.workerId); assert.deepEqual(f.store.currentLease(f.scope), lease);
+    }
+  }
+  if (blocked) {
+    // Rejected DELETE leaves existing trusted reconciliation available; it does not invent an outcome.
+    f.store.reconcileOutbox(lease, intent.id, 'independent-result', 'cancelled');
+  }
+  f.store.beginDeletion(f.scope);
+  assert.equal(f.store.outboxStatus(f.scope, intent.id), blocked ? 'cancelled' : status);
+  assert.throws(() => f.store.transitionOutbox(lease, intent.id, 'sending'), { code: 'THREAD_DELETED' });
+  f.reopen(); f.store.assertDeletionSafe(f.scope);
+  f.store.recordWorkerDestroyed(lease.workerId); f.store.completeDeletion(f.scope);
+  assert.throws(() => f.store.outboxStatus(f.scope, intent.id), { code: 'NOT_FOUND' });
+});
+
+test('legacy cancellation without independent proof and unrecognized effects remain undeletable', t => {
+  const f = fixture(t); f.worker(); const lease = f.store.allocate(f.scope); f.store.bindAssignment(f.scope, 'assignment-effect');
+  const intent = f.store.prepareOutbox(lease, 'submit', 'effect', 'payload-effect');
+  const db = new DatabaseSync(join(f.directory, 'control.db'));
+  try {
+    for (const status of ['cancelled', 'rejected', 'future-state']) {
+      db.prepare('UPDATE outbox SET status=? WHERE id=?').run(status, intent.id); f.reopen();
+      assert.throws(() => f.store.beginDeletion(f.scope), { code: 'DELETION_RECONCILIATION_REQUIRED' });
+      assert.equal(f.store.authority.contains(f.scope), false); assert.equal(f.store.outboxStatus(f.scope, intent.id), status);
+    }
+  } finally { db.close(); }
+});
+
+test('restoring an old ambiguous outbox under a tombstone preserves its evidence and quarantines bound workers', t => {
+  const f = fixture(t); f.worker('worker-effect'); const lease = f.store.allocate(f.scope); f.store.bindAssignment(f.scope, 'assignment-effect');
+  const intent = f.store.prepareOutbox(lease, 'submit', 'effect', 'payload-effect'); f.store.transitionOutbox(lease, intent.id, 'sending');
+  const backup = join(f.directory, 'old-effect.db');
+  const db = new DatabaseSync(join(f.directory, 'control.db')); db.exec(`VACUUM INTO '${backup}'`); db.close();
+  f.store.reconcileOutbox(lease, intent.id, 'independent-rejection', 'cancelled'); f.store.beginDeletion(f.scope);
+  f.restoreDatabase(backup);
+  assert.equal(f.store.authority.contains(f.scope), true); assert.equal(f.store.getThread(f.scope).status, 'deleting');
+  assert.equal(f.store.outboxStatus(f.scope, intent.id), 'sending'); assert.equal(f.store.workerStatus(lease.workerId), 'quarantined');
+  assert.throws(() => f.store.beginDeletion(f.scope), { code: 'DELETION_RECONCILIATION_REQUIRED' });
+  assert.throws(() => f.store.completeDeletion(f.scope), { code: 'DELETION_RECONCILIATION_REQUIRED' });
+  assert.throws(() => f.store.issueWorkerRpcCapability(lease, 'delete', 30_000), { code: 'DELETION_RECONCILIATION_REQUIRED' });
+  assert.throws(() => f.store.reconcileOutbox(lease, intent.id, 'agent-claim', 'cancelled'), { code: 'THREAD_DELETED' });
+  f.reopen(); assert.equal(f.store.outboxStatus(f.scope, intent.id), 'sending'); assert.equal(f.store.workerStatus(lease.workerId), 'quarantined');
+});
+
 import { DatabaseSync } from 'node:sqlite';
 
 test('thread request identity survives restart and terminal deletion, with exact tenant and deployment checks', t => {

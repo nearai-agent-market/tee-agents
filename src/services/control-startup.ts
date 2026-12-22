@@ -98,7 +98,7 @@ export async function startControl(configPath: string, receipt?: ControlBootstra
   };
   try {
     records = new GatewayRecords({ path: join(config.paths.gateway, 'gateway.db'), maxRecordBytes: config.limits.gatewayRecordBytes, maxThreadBytes: config.limits.gatewayThreadBytes, assertScope,
-      assertDeleted: scope => { invariant(store.authority.contains(scope) && store.getThread(scope).status === 'deleting' && store.workersForThread(scope).every(worker => store.workerStatus(worker) === 'destroyed'), 'WORKER_DELETE_PENDING', 'Destroy every assigned worker before removing gateway records.'); },
+      assertDeleted: scope => { store.assertDeletionSafe(scope); invariant(store.authority.contains(scope) && store.getThread(scope).status === 'deleting' && store.workersForThread(scope).every(worker => store.workerStatus(worker) === 'destroyed'), 'WORKER_DELETE_PENDING', 'Destroy every assigned worker before removing gateway records.'); },
     });
     const durable = records;
     const assignments = new AssignmentPolicy(assignmentFile.assignments, scope => store.getThread(scope).packageDigest, Date.now, {

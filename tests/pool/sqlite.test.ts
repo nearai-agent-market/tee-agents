@@ -8,6 +8,7 @@ import { ControlStore } from '../../src/control/store.ts';
 import type { CheckpointRef } from '../../src/core/contracts.ts';
 import type { PoolEntry, ReserveWorkerInput } from '../../src/pool/contracts.ts';
 import { ReadinessProof } from '../../src/pool/readiness.ts';
+import { WarmPoolController } from '../../src/pool/controller.ts';
 import { release, workerFixture } from './fixtures.ts';
 
 function fixture(t: TestContext) {
@@ -78,6 +79,30 @@ test('actual TLS readiness admission and lease allocation share a durable revisi
   await assert.rejects(f.store.pool.markReady(used.id, used.revision, proof), /eligible|Spent/);
   f.reopen(); assert.equal(f.store.allocate(f.thread).workerId, lease.workerId);
   assert.equal((await f.store.pool.snapshot()).entries[0]!.everAssigned, true);
+});
+
+test('restored tombstone with an unresolved effect quarantines the actual pool entry before provider cleanup', async t => {
+  const f = fixture(t), worker = await workerFixture(); t.after(() => worker.close());
+  const booting = await reserveBooting(f.store);
+  const proof = await ReadinessProof.verify(worker.discovery, release, worker.readiness, AbortSignal.timeout(10000));
+  await f.store.pool.markReady(booting.id, booting.revision, proof);
+  const lease = f.store.allocate(f.thread); f.store.bindAssignment(f.thread, 'assignment-effect');
+  const intent = f.store.prepareOutbox(lease, 'submit', 'effect', 'payload-effect'); f.store.transitionOutbox(lease, intent.id, 'sending');
+  // Model an old-version deletion record that incorrectly granted destruction.
+  const db = new DatabaseSync(f.path);
+  try {
+    const row = db.prepare('SELECT record FROM pool_entries WHERE worker_id=?').get(lease.workerId) as { record: string };
+    const entry = JSON.parse(row.record) as PoolEntry;
+    db.prepare('UPDATE pool_entries SET record=? WHERE worker_id=?').run(JSON.stringify({ ...entry, state: 'destroy_pending', destroyAuthorization: { kind: 'terminal_delete', tombstoneId: f.thread.threadId } }), lease.workerId);
+  } finally { db.close(); }
+  f.store.authority.tombstone(f.thread); f.reopen();
+  assert.equal((await f.store.pool.snapshot()).entries[0]!.state, 'quarantined'); assert.equal(f.store.workerStatus(lease.workerId), 'quarantined');
+  let destroys = 0;
+  const pool = new WarmPoolController({ inventory: f.store.pool, release, readiness: worker.readiness, discover: async () => undefined, config: { maxLive: 1, desiredReady: 0 },
+    provider: { mode: 'phala', async provision() { assert.fail('No provisioning permitted'); }, async destroy() { destroys++; } },
+  });
+  try { await pool.drainAndRetireUnused(); await pool.tick(); assert.equal(destroys, 0); } finally { await pool.close(); }
+  assert.equal(f.store.outboxStatus(f.thread, intent.id), 'sending');
 });
 
 test('refresh removes allocator eligibility until another actual channel verification succeeds', async t => {

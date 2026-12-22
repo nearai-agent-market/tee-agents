@@ -150,9 +150,11 @@ export function createControlHandler(services: ApiServices): RequestListener {
         if (!deletion.complete && services.removeContent) {
           // Tombstone fences new writes; release admission lock before a remote
           // stop waits for an in-flight output callback to observe that fence.
+          services.store.assertDeletionSafe(scope);
           await services.removeContent(scope, deletion.workerId);
           await locks.run(scope, async () => {
             if (services.store.getThread(scope).status === 'deleted') return;
+            services.store.assertDeletionSafe(scope);
             await services.content.removeThread(scope);
             services.store.completeDeletion(scope);
           });
