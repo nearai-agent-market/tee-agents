@@ -241,6 +241,34 @@ acceptance. The original fifty-session check remains deferred.
 
 Source is now published on `codex/confidential-agent-platform` in
 [draft PR #1](https://github.com/nearai-agent-market/tee-agents/pull/1). GitHub
-verified the signature of published head `d09a89cc549ad167bc10698c9f970b46e8cfdb09`.
+verified the signature of the initial published head `d09a89cc549ad167bc10698c9f970b46e8cfdb09`.
 Default `main` remains an empty signed baseline; the implementation is not merged.
 This publication does not establish deployment, successful live sessions or recovery.
+
+## Fresh eleven-session attempt: bootstrap deadline and complete cleanup
+
+The fresh public-fixture attempt `0ffa8ffc` used the same `9c99a2d` service images.
+The corrected functional driver waited through transient incomplete inventory
+coverage instead of repeating the earlier immediate `FUNCTIONAL_POOL` failure.
+It reached `FUNCTIONAL_DEADLINE` at 10:41:46 UTC with zero admissions and all
+twelve children still `booting`. The last observed bootstrap diagnostics were
+eleven `PHALA_BOOTSTRAP_UNAVAILABLE` and one `BOOTSTRAP_NOT_READY`. These finite
+codes do not identify the underlying cause; no agent, inference or checkpoint
+operation ran, and no fresh-worker recovery was attempted.
+
+All twelve unused children were independently confirmed absent, followed by
+the controller at 10:43:17 UTC and paired backup at 10:44:29 UTC. All fourteen
+resources from this attempt are absent and both cleanup timers are inactive.
+The original failed result retains its pending-cleanup snapshot; subsequent
+terminal cleanup ledgers establish the final absence. The completed cleanup of
+`452dcb27` and the earlier 18 stopped CVMs with 360 GB of retained disks remain
+separate historical records. No live session or readiness gate passed.
+
+Hosted CI independently passed for commit
+`12f2d30ea07f9db83c3505a7c385fcf1be9bbcd9`: both `verify` and `runtime` succeeded
+in [GitHub Actions run 51311181079](https://github.com/nearai-agent-market/tee-agents/actions/runs/51311181079).
+The CI fixes give the required UID 1000 a disposable checkout while preserving
+all Git history for publication scanning, and supply the coordinator fixture's
+required thread-creation idempotency key. Production identity and API guards were
+unchanged. These hosted code and local runtime checks do not establish successful
+cloud bootstrap, live concurrency, checkpoint persistence or recovery.

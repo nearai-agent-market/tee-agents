@@ -5,23 +5,28 @@ fresh-worker recovery**, with no endurance run. The original 50-session check is
 deferred. The v3 benchmark profile identifies the reduced target explicitly;
 existing v2 manifests and results remain fixed at 50. Neither live check has passed.
 
-Latest cloud result, 2026-12-23: the eleven-session attempt `452dcb27` using
-`9c99a2d` failed before admission. The driver treated transient incomplete pool
-coverage during inventory refresh as a terminal `FUNCTIONAL_POOL` failure.
-Zero sessions, messages or checkpoints were created. All fourteen resources from
-this attempt are confirmed absent: twelve unused children, control and backup.
-Earlier failed tests retain 18 stopped CVMs and 360 GB of potentially
-billable disks. Live continuation and 11-session readiness remain unproven.
+Latest cloud result, 2026-12-23: the fresh eleven-session attempt `0ffa8ffc`, using
+the unchanged `9c99a2d` service images, reached `FUNCTIONAL_DEADLINE` at
+10:41:46 UTC with zero admissions. The corrected driver waited through transient
+incomplete inventory coverage, but all twelve children remained `booting`. The
+last observed bootstrap diagnostics were eleven `PHALA_BOOTSTRAP_UNAVAILABLE`
+and one `BOOTSTRAP_NOT_READY`; the underlying cause remains unknown. No session,
+message or checkpoint was created. All fourteen resources from this attempt are
+confirmed absent: twelve unused children, control and backup.
+The earlier `452dcb27` attempt's fourteen resources are confirmed absent. Earlier
+failed tests retain 18 stopped CVMs and 360 GB of potentially billable disks.
+Live continuation and 11-session readiness remain unproven.
 
 This is a preproduction implementation, not a deployed confidential hosting service. `src/services/control-main.ts` and `src/services/worker-env.ts` assemble the trusted services with explicit release and storage configuration; the separate `src/control/server.ts` development entry point requires local mode. Local tests, real OpenCode/Chromium execution against synthetic services, simulated attestation, and unit benchmark fixtures establish functional behavior only. They do not establish confidential deployment, production durability, latency targets or live acceptance for either target.
 
 ## Current verification
 
 - **Local:** 1,002 tests pass with zero skips, plus type checking and build. The assembled integration now completes 11 concurrent OpenCode sessions and restores conversation and files on a fresh worker using real TLS and restic. The previous default remains two sessions. Cloud provisioning, attestation and inference in that integration are synthetic.
+- **Hosted CI:** both `verify` and `runtime` passed for commit `12f2d30ea07f9db83c3505a7c385fcf1be9bbcd9` in [GitHub Actions run 51311181079](https://github.com/nearai-agent-market/tee-agents/actions/runs/51311181079). The checks cover the tested code and local runtime fixtures; they do not establish live TEE or session acceptance.
 - **Operational drivers:** 215 offline tests pass with zero skips across the two-session Market parent, immutable launch assembly, backup dependency, native lifecycle and read-only outcome components. Independent review and strict type checking pass. These checks make no real Market mutation or cloud provisioning call.
 - **Live components:** verified Phala worker/control startup, public NEAR confidential inference, an operational cloud S3 backup/restore check, and authenticated Market MCP discovery have passed separately.
-- **Live sessions:** the latest eleven-session attempt failed before admission because of the pool-coverage handling above. The earlier two-worker test failed during checkpoint transfer. Transfer diagnostics were included in the latest images, but no checkpoint operation ran. No cloud session recovery or 11-session readiness has passed; 50 is deferred.
-- **Resources:** all fourteen resources from the latest attempt are confirmed absent. The 18 retained CVMs from earlier attempts are stopped, with 360 GB of potentially billable disks. Retained disks do not establish recoverable checkpoints. Failed or uncertain work is not replayed.
+- **Live sessions:** `0ffa8ffc` reached its functional deadline before admission while all twelve workers were still booting. Transient inventory coverage no longer caused an immediate driver failure. The bootstrap codes do not identify a root cause. The earlier two-worker checkpoint-transfer failure remains unresolved; no checkpoint operation ran in either eleven-session cloud attempt. No cloud session recovery or 11-session readiness has passed; 50 is deferred.
+- **Resources:** all fourteen resources from `0ffa8ffc` are confirmed absent; its cleanup timers are inactive. All fourteen resources from `452dcb27` are confirmed absent. The 18 retained CVMs from earlier attempts are stopped, with 360 GB of potentially billable disks. Retained disks do not establish recoverable checkpoints. Failed or uncertain work is not replayed.
 
 The [session investigation](live-session-investigation-2026-12-23.md) records the failed tests, fixes and evidence limits. See also the [component checks](live-service-preflight-2026-12-22.md) and [worker startup check](live-worker-preflight-2026-12-22.md).
 
@@ -30,10 +35,10 @@ The [session investigation](live-session-investigation-2026-12-23.md) records th
 | Dependency | Current state | Required next result |
 | --- | --- | --- |
 | Current service images | Control and supervisor images from `9c99a2d`, including the eleven-upload capacity fix and transfer diagnostics, are built, independently audited and published. Verified immutable digests were used for the latest attempt. | Retain exact image/configuration pins for subsequent checks. Temporary registry publication does not establish a production registry or deployment readiness. |
-| Eleven-session parallelism and recovery | The latest attempt failed before admission on transient pool coverage; its owned-resource cleanup is complete. The earlier live checkpoint-transfer failure remains unresolved. | Correct and test the driver's transient-coverage handling, then run a fresh short test: 11 concurrent sessions, committed checkpoints and one continuation on a different worker. Public-fixture lifecycle evidence alone does not establish Red Timmy report quality or live benchmark acceptance. |
+| Eleven-session parallelism and recovery | The corrected driver waited through transient pool coverage, but `0ffa8ffc` reached its functional deadline with twelve booting workers and zero admissions. Scoped cleanup is complete; the bootstrap cause and earlier live checkpoint-transfer failure remain unresolved. | Diagnose bootstrap availability before another bounded test of 11 concurrent sessions, committed checkpoints and one continuation on a different worker. Public-fixture lifecycle evidence alone does not establish Red Timmy report quality or live benchmark acceptance. |
 | Market pilot | The local two-session driver now connects immutable launch inputs, the native lifecycle, read-only MCP outcome checks and cleanup retention. It has offline coverage only. The available worker credential does not advertise buyer assignment-creation tools. | Obtain two authorized self-hire assignments and validate the assembled driver against real report/message outcomes through MCP. |
 | Current test capacity | The pre-run account observation had 15 remaining running-CVM slots, 28 vCPUs and 56 GiB of RAM. Eleven workers, one recovery spare, control and backup require 14 medium CVMs, 28 vCPUs and 56 GiB. | Recheck capacity before provisioning and enforce the total budget. The topology fit that observation with no spare CPU/RAM capacity. It is not a current availability claim or reservation; the original 50-session capacity gate is deferred. |
-| Public source release | Source is published on `codex/confidential-agent-platform` in [draft PR #1](https://github.com/nearai-agent-market/tee-agents/pull/1). GitHub verified the signature of published head `d09a89cc549ad167bc10698c9f970b46e8cfdb09`. Default `main` remains an empty signed baseline; the implementation is not merged. | Complete PR review before merging. Source publication does not establish deployment or live readiness; preserve existing audit references and signed-commit rules. |
+| Public source release | Source is published on `codex/confidential-agent-platform` in [draft PR #1](https://github.com/nearai-agent-market/tee-agents/pull/1), with hosted checks passing at `12f2d30ea07f9db83c3505a7c385fcf1be9bbcd9`. Default `main` remains an empty signed baseline; the implementation is not merged. | Complete PR review before merging. Source publication and CI do not establish deployment or live readiness; preserve existing audit references and signed-commit rules. |
 | Private customer data | The current NEAR deployment policy is approved only for public diagnostics. | Approve the complete inference serving trust scope and the remaining production boundaries below. |
 
 ## Implemented code and remaining composition
