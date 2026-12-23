@@ -1,68 +1,47 @@
 # Production readiness gates
 
 Current validation scope, approved 2026-12-23: **11 concurrent sessions and one
-fresh-worker recovery**, with no endurance run. The original 50-session check is
-deferred. The v3 benchmark profile identifies the reduced target explicitly;
-existing v2 manifests and results remain fixed at 50. Neither live check has passed.
-The user subsequently deferred Market integration testing: the current diagnostic
-checks hosting with public fixtures. Market credentials or assignments are not a
-dependency for that diagnostic.
+fresh-worker recovery**, with no endurance run. The user deferred Market sessions
+and assignments; the current diagnostic tests hosting with public source
+fixtures. The original 50-session check remains deferred. The v3 benchmark
+profile identifies eleven explicitly; existing v2 manifests remain fixed at fifty.
+The diagnostic does not replace either production benchmark.
 
-Earlier eleven-session cloud result, 2026-12-23: attempt `4de9b3e9`, using the
-`b54e5d8` service images and smaller `71a6b8e` runtime, reached twelve ready
-workers at 12:52:13 UTC. Eleven distinct workers then admitted turns; two complete
-observation sweeps found all eleven requests inflight. This establishes overlap
-of admitted turns, not successful useful work or benchmark acceptance. The
-original work cutoff arrived at 12:54:13 UTC before completion or recovery was
-proven. A later cleanup observation recorded two attestation connection errors,
-two upstream inference HTTP 502 errors, and ten checkpoint capture cancellations.
-Those diagnostics do not identify all underlying causes.
+Live run `77535503`, using `0222b3a`, verified all requested hosting behavior:
+eleven overlapping sessions on distinct Phala workers completed with committed
+checkpoints; one thread continued on a different worker with its conversation and
+three saved files preserved. The file digests matched before suspension and after
+the new reply. Cold startup took 764.8 seconds and was measured separately.
+The overlap is of admitted, inflight turns; it does not prove simultaneous useful
+GPU work or the under-five-second warm-allocation target.
 
-The controller, eleven assigned workers and dependent backup are confirmed
-stopped as of 13:07:39 UTC, preserving 260 GB of disks. The unused spare is absent
-and the exact cleanup timers are inactive. Together with earlier retained
-resources, 31 stopped CVMs retain 620 GB of potentially billable disks. Retention
-does not establish recoverable checkpoints; uncertain turns are not replayed.
-Earlier attempts `04d04230`, `0ffa8ffc` and `452dcb27` are fully cleaned.
-Live continuation and 11-session readiness remain unproven.
+The functional checks completed before their work deadline with no recorded
+failure. The original overall result is `incomplete` because its first three-
+minute cleanup pass did not finish. Follow-up reconciliation completed the purge
+of all eleven threads and confirmed all thirteen worker VMs, controller and backup
+absent. Their four cleanup units are inactive. This later cleanup record does not
+rewrite the original result or establish full benchmark acceptance.
 
-Subsequent checks identified a missing system CA bundle in the control image,
-which prevented restic from trusting HTTPS storage. Commit `6a5ff23` fixes it and
-passes hosted CI and the actual image regression. A local fixed-image container
-then completed backup, primary-loss restore, byte verification and purge against
-a live cloud S3 backend in 33.7 seconds. This is storage interoperability, not TEE
-agent-session recovery. Its eleven-session attempt `8d479679` was stopped before
-admitting any threads because cold startup consumed the available work window.
-All fourteen resources from that attempt are confirmed absent. The next explicit
-diagnostic allows three more minutes for cold startup, preserving operation
-limits and recovery checks; it does not alter production benchmark thresholds.
-The current retained total from earlier failed assigned runs is 35 stopped CVMs
-with 700 GB of potentially billable disks, not proven recoverable checkpoints.
+The implementation is **preproduction**. Public-fixture hosting evidence does not
+establish Red Timmy report quality, private-data inference approval, production
+network isolation, or the full live benchmark. Earlier startup and backup failures,
+the system CA fix, and exact evidence limits are recorded in the
+[session investigation](live-session-investigation-2026-12-23.md).
 
-A subsequent one-worker startup check (`689f98b4`) also failed to reach readiness
-within its original limit. VM boot and sealed configuration delivery succeeded,
-but the worker TLS endpoint remained unavailable. Container uptime observations
-indicate a supervisor restart while the verifier stayed up; they do not establish
-the underlying startup error. The unused worker is confirmed absent and its
-cleanup timer is inactive. No agent job, inference call or Market effect ran.
-
-With attested startup diagnostics added in `b54e5d8`, the next isolated worker
-(`d56d4927`) passed live readiness at 12:02:54 UTC. Image loading occupied most
-of startup; the pinned runtime, network denial, browser and tool checks then
-completed. The worker was confirmed absent at 12:04:03 UTC and its cleanup timer
-is inactive. This identifies a successful startup, not the cause of the earlier
-failures, live session execution, parallelism or recovery.
-
-This is a preproduction implementation, not a deployed confidential hosting service. `src/services/control-main.ts` and `src/services/worker-env.ts` assemble the trusted services with explicit release and storage configuration; the separate `src/control/server.ts` development entry point requires local mode. Local tests, real OpenCode/Chromium execution against synthetic services, simulated attestation, and unit benchmark fixtures establish functional behavior only. They do not establish confidential deployment, production durability, latency targets or live acceptance for either target.
+Earlier failed runs retain **37 stopped CVMs and 740 GB of potentially billable
+disks**. All twelve workers from `196818c0` are absent; its controller and backup
+are stopped because cleanup purged nine threads but left two pending, alongside
+an exhausted spare-deletion record. Their exact cleanup timers and services are
+inactive. Retention does not prove recovery, and uncertain work is never replayed.
 
 ## Current verification
 
 - **Local:** 1,018 tests pass with zero skips, plus type checking and build. The assembled integration now completes 11 concurrent OpenCode sessions and restores conversation and files on a fresh worker using real TLS and restic. The previous default remains two sessions. Cloud provisioning, attestation and inference in that integration are synthetic.
-- **Hosted CI:** checks passed for commit `6a5ff237fc9a64e2c39caa2a425dd925fee49a2d` in [GitHub Actions run 51348012043](https://github.com/nearai-agent-market/tee-agents/actions/runs/51348012043). The checks cover the tested code and local runtime fixtures; they do not establish live TEE or session acceptance.
+- **Hosted CI:** checks passed for commit `0222b3a6b3bde7a5ad50853c7e18b38362d7089e` in [GitHub Actions run 51365431603](https://github.com/nearai-agent-market/tee-agents/actions/runs/51365431603). The checks cover the tested code and local runtime fixtures; they do not establish live TEE or session acceptance.
 - **Operational drivers:** 215 offline tests pass with zero skips across the two-session Market parent, immutable launch assembly, backup dependency, native lifecycle and read-only outcome components. Independent review and strict type checking pass. These checks make no real Market mutation or cloud provisioning call.
 - **Live components:** verified Phala worker/control startup, public NEAR confidential inference, an operational cloud S3 backup/restore check, and authenticated Market MCP discovery have passed separately.
-- **Live sessions:** hosting-only run `196818c0` reached twelve ready workers after 754 seconds of cold startup. Eleven distinct workers overlapped, and all eleven initial turns completed with committed checkpoints. Fresh-worker continuation failed before allocation: suspension returned `PHALA_DELETE_UNCONFIRMED` after Phala accepted deletion but still reported the old worker. The provider now polls for confirmed absence within its existing timeout; focused and full local checks pass, but the fix still needs a new live check. This fixture is not Red Timmy or Market acceptance; 50 remains deferred.
-- **Resources:** 35 owned CVMs from earlier failed assigned runs are stopped with 700 GB of potentially billable disks. Their unused spares are absent and cleanup timers inactive. All fourteen resources from unassigned attempt `8d479679` are absent. Retained disks do not establish recoverable checkpoints. Failed or uncertain work is not replayed.
+- **Live sessions:** `77535503` recorded eleven overlapping initial completions, fresh-worker continuation and preserved checkpoint-file digests through verified live transport. Its functional checks passed; serial teardown exceeded the initial cleanup window and subsequently completed through guarded reconciliation. Earlier `196818c0` failed old-worker deletion confirmation; `4ab32359` confirmed the fix but hit its work deadline before observing the follow-up. Those results remain unchanged. This public fixture is not Red Timmy or Market acceptance; 50 remains deferred.
+- **Resources:** All fifteen CVMs from `77535503` are absent, all eleven threads are purged, and its four exact cleanup units are inactive. The six CVMs from `4ab32359` are also absent. Earlier runs retain 37 stopped CVMs with 740 GB of potentially billable disks. All twelve workers from `196818c0` are absent; its control and backup disks are retained because cleanup did not fully settle. All fourteen resources from each unassigned attempt `8d479679` and `dad78403` are absent. Retention does not establish recovery; no new paid compute remains active from these hosting checks.
 
 The [session investigation](live-session-investigation-2026-12-23.md) records the failed tests, fixes and evidence limits. See also the [component checks](live-service-preflight-2026-12-22.md) and [worker startup check](live-worker-preflight-2026-12-22.md).
 
@@ -70,11 +49,11 @@ The [session investigation](live-session-investigation-2026-12-23.md) records th
 
 | Dependency | Current state | Required next result |
 | --- | --- | --- |
-| Current service images | The `6a5ff23` trusted service images include bounded attestation queueing, fixed backup deadline diagnostics and the system CA bundle. Exact committed inputs and image archives were audited before immutable publication; control and workers reached verified readiness. | Complete live session and recovery checks. Temporary registry publication does not establish a production registry or deployment readiness. |
-| Eleven-session parallelism and recovery | `196818c0` completed eleven overlapping initial turns and committed checkpoints. Its recovery phase failed while awaiting old-worker deletion. | Deploy the tested asynchronous deletion fix and verify continuation on a different worker. Public-fixture lifecycle evidence alone does not establish Red Timmy report quality or the full live benchmark. |
+| Current service images | The `0222b3a` trusted service images include bounded attestation queueing, backup diagnostics, the system CA bundle and confirmed asynchronous deletion. Audited immutable images completed the live hosting checks. | Move to a production registry and approved release process. Temporary publication does not establish deployment readiness. |
+| Eleven-session parallelism and recovery | `77535503` verified eleven initial completions, fresh-worker continuation and unchanged saved files. Its original overall result remains incomplete because initial cleanup timed out; a separate record confirms later thread purge and all fifteen CVMs absent. | Keep the original result and separate cleanup evidence. Red Timmy quality, warm-allocation latency and full benchmark acceptance require their own evidence. |
 | Market pilot, deferred by user | The local two-session driver connects immutable launch inputs, the native lifecycle, read-only MCP outcome checks and cleanup retention. It has offline coverage only. | Outside the current hosting test. A later Market acceptance run needs authorized assignments and real report/message outcomes through MCP. |
-| Current test capacity | The pre-run account observation had 15 remaining running-CVM slots, 28 vCPUs and 56 GiB of RAM. Eleven workers, one recovery spare, control and backup require 14 medium CVMs, 28 vCPUs and 56 GiB. | Recheck capacity before provisioning and enforce the total budget. The topology fit that observation with no spare CPU/RAM capacity. It is not a current availability claim or reservation; the original 50-session capacity gate is deferred. |
-| Public source release | Source is published on `codex/confidential-agent-platform` in [draft PR #1](https://github.com/nearai-agent-market/tee-agents/pull/1), with hosted checks passing at `6a5ff237fc9a64e2c39caa2a425dd925fee49a2d`. Default `main` remains an empty signed baseline; the implementation is not merged. | Complete PR review before merging. Source publication and CI do not establish deployment or live readiness; preserve existing audit references and signed-commit rules. |
+| Current test capacity | Before controller `77535503` launched, the complete account observation showed 14 remaining running-CVM slots, 26 vCPUs and 52 GiB after the backup was running. Control plus twelve workers required 13 medium CVMs, 26 vCPUs and 52 GiB. | Recheck capacity before provisioning and enforce the total budget. The topology fit that observation with no spare CPU/RAM capacity. This is not a current reservation; fifty-session capacity remains deferred. |
+| Public source release | Source is published on `codex/confidential-agent-platform` in [draft PR #1](https://github.com/nearai-agent-market/tee-agents/pull/1), with hosted checks passing at `0222b3a6b3bde7a5ad50853c7e18b38362d7089e`. Default `main` remains an empty signed baseline; the implementation is not merged. | Complete PR review before merging. Source publication and CI do not establish deployment or live readiness; preserve existing audit references and signed-commit rules. |
 | Private customer data | The current NEAR deployment policy is approved only for public diagnostics. | Approve the complete inference serving trust scope and the remaining production boundaries below. |
 
 ## Implemented code and remaining composition

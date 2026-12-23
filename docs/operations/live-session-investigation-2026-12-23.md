@@ -502,3 +502,64 @@ checkpoint and lease checks are unchanged. All 28 provider tests and the full
 1,018-test suite pass without skips, along with type checking and build. A fresh
 live recovery check is still required. The failed run is undergoing guarded
 cleanup; no agent message is replayed.
+
+
+Cleanup reconciled eight already committed suspensions through the existing API,
+only after two exact provider observations confirmed each worker absent. No turn
+was replayed. All twelve children were subsequently confirmed absent. The old
+pool had exhausted its retries and still retained a pending record for the unused
+spare; bounded cleanup purged nine threads and left two pending. The controller
+and backup were therefore stopped with their 40 GB of disks retained. All four
+exact cleanup units are inactive. Including earlier retained resources, 37 owned
+CVMs are stopped with 740 GB of potentially billable disks. This settlement is
+compute shutdown, not completed data purge or recovery proof.
+
+The deletion fix is published as `0222b3a`; hosted verification and runtime checks
+pass. Both exact images passed real import/CA checks and separate source/archive
+audits. The next live check focuses on two sessions and fresh-worker continuation,
+since the eleven initial completions are already established. Market remains
+outside the current hosting scope.
+
+
+Focused run `4ab32359` used the fixed `0222b3a` images. Both initial sessions
+completed with checkpoints. Suspension returned HTTP 200 after 28.1 seconds,
+with the old worker confirmed destroyed; a different worker restored the exact
+checkpoint and returned HTTP 200 after 6.0 seconds. A follow-up turn was admitted.
+The original work deadline then expired before that turn's completion was
+observed, so the recorded result remains `FUNCTIONAL_DEADLINE`, not a pass.
+The turn settled with a clean generation-two checkpoint during cleanup. No turn
+was replayed or test deadline changed.
+
+All four worker VMs, including a replacement, plus the controller and backup were
+confirmed absent. Thread purge completed, and all four cleanup units are inactive.
+The earlier 37 stopped CVMs and 740 GB remain untouched. The subsequent eleven-
+session run `77535503` uses the already tested `warm-start-30m-v1` schedule and the
+same fixed images: its functional clock starts only after all twelve workers are
+ready. The fixed engine and its recovery assertions are unchanged.
+
+
+Run `77535503` reached twelve ready workers after 764.8 seconds of cold startup.
+Its immutable functional clock then started, retaining the original work and
+cleanup checks. All eleven initial turns overlapped on distinct workers and
+completed with clean committed checkpoints. Suspension confirmed old-worker
+deletion; a different worker enrolled the exact checkpoint, completed a new reply
+with the prior conversation, and retained matching digests for all three saved
+workspace files.
+
+The recorded functional result has no failure and explicitly confirms eleven
+initial completions, fresh-worker continuation and preserved file digests. These
+checks completed before the work deadline. Its overall status remains
+`incomplete`: the serial cleanup exceeded its initial three-minute window.
+The parent recorded a healthy functional outcome with cleanup pending, and
+separate guarded reconciliation was required. The original result is preserved;
+this is public-fixture lifecycle evidence, not the full production benchmark,
+Red Timmy report-quality acceptance, or a fifty-session claim.
+
+Follow-up reconciliation completed the purge of all eleven threads. All thirteen
+worker VMs, including the recovery worker and an unassigned replacement, were
+confirmed absent before deleting the controller. Controller absence was confirmed
+at 16:06:54 UTC; its dependent backup was then deleted and confirmed absent at
+16:07:42 UTC. All four exact cleanup timers and services are inactive. The separate
+cleanup settlement preserves the original `incomplete` result and its null
+functional failure. No paid compute remains active from this run. The earlier
+37 stopped CVMs and their 740 GB of potentially billable disks remain retained.
