@@ -44,8 +44,19 @@ could not verify the control's child ledger. Both new CVMs were then confirmed
 stopped with their 40 GB of disks retained; the exact paired cleanup timers
 were suspended under a separate preservation plan. No child absence or checkpoint
 recovery is claimed. Together, the two failed tests retain six stopped CVMs
-and 120 GB of disks. The startup cause is not yet established. These results
-do not replace the failed cloud session test.
+and 120 GB of disks.
+
+On 2026-12-23, local tests of that exact control image found that UID 1000
+cannot traverse its root-owned source directories; the same module imports
+successfully as root. This is a confirmed image defect, although the original
+guest exception was not collected. Commit `7866f54` normalizes public source
+and package permissions inside both trusted service images while preserving
+root ownership. Its import regression rejects the broken images. Fresh exact-commit images
+passed actual Node 24.22.1 and UID 1000 imports from a deliberately restrictive
+build context, and an independent archive audit confirmed source bytes, final
+permissions and absence of private application files or credential environment
+values. This is local image validation; the corrected images still need a
+successful cloud test. These results do not replace the failed cloud session test.
 
 An independent local OpenCode/NEAR diagnostic received four HTTP 200 SSE
 responses, all rejected before receipt verification. A separate public format

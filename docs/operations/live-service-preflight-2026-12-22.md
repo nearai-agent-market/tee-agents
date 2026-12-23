@@ -38,7 +38,7 @@ container-status read identified the exact approved control image restarting
 with exit code 1; the verifier container was running. No raw container logs,
 commands or environment were retrieved. The test did not reach verified health,
 publish a source package, create a thread or submit an agent turn. Its startup
-cause remains unproven. A separate local authenticated MCP discovery using the
+exception was not collected. A separate local authenticated MCP discovery using the
 same configured Market credential passed all nine required worker schemas;
 this does not establish connectivity from the cloud guest.
 
@@ -57,6 +57,24 @@ Later local changes in `5e2b6c2` and `9c6a4bd` preserve unresolved Market effect
 before deletion and expose bounded, assignment-scoped effect status to the
 trusted operator. All 768 tests passed with zero skips, along with type checking,
 build and publication scanning. These changes are not in the deployed images.
+
+## Subsequent local image diagnosis: 2026-12-23
+
+Import-only probes of the exact `f96bbd6` control image fail as UID 1000 and
+succeed as root: the packaged source directories are root-owned with mode
+`0700`. A later candidate image has the same defect and was rejected before
+publication. These local probes used no network, credentials or service startup;
+they establish an image permissions defect, not the original guest exception.
+
+Commit `7866f54` normalizes public application file and directory permissions
+inside both service Dockerfiles, retaining root ownership and preventing agent
+writes. A new image regression checks actual Node 24.22.1, UID 1000, source modes
+and imports of both service configuration modules in isolated containers. It
+correctly rejects the broken candidates. Both fresh images passed the corrected check in `c639ffb`, including syntax-only
+checks of executable entrypoints, when built from deliberately restrictive
+`0600`/`0700` source exports. An independent archive audit verified all image
+layer digests, selected source/package/tool bytes and final public application
+permissions. This remains local image validation, not a successful cloud run.
 
 ## Control service on Phala
 
