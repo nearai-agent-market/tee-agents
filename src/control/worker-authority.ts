@@ -11,7 +11,7 @@ import { sameRpcLease, validateRpcLease } from '../worker/rpc.ts';
 import type { ThreadContentStore, ThreadLocks } from './content.ts';
 import type { ControlStore } from './store.ts';
 
-export const workerAuthorityActions = ['authorize', 'assert-lease', 'assert-enrollment', 'record-output', 'begin-checkpoint', 'before-checkpoint-commit', 'commit-checkpoint', 'finish-suspend', 'checkpoint-failed', 'turn-settled', 'assert-suspended', 'assert-deleted', 'backup-put', 'backup-get', 'gateway-capability'] as const;
+export const workerAuthorityActions = ['authorize', 'assert-lease', 'assert-enrollment', 'record-output', 'begin-checkpoint', 'before-checkpoint-commit', 'commit-checkpoint', 'finish-suspend', 'checkpoint-failed', 'turn-settled', 'assert-suspended', 'assert-deleted', 'backup-put', 'backup-get', 'gateway-capability', 'gateway-failed'] as const;
 export type WorkerAuthorityAction = typeof workerAuthorityActions[number];
 export interface WorkerAuthorityOptions {
   store: ControlStore;
@@ -81,7 +81,7 @@ export class WorkerAuthorityService {
     const extras: Record<WorkerAuthorityAction, string[]> = {
       authorize: ['token', 'rpcAction'], 'assert-lease': [], 'assert-enrollment': ['enrollment'], 'record-output': ['messageId', 'output'],
       'begin-checkpoint': [], 'before-checkpoint-commit': ['checkpoint'], 'commit-checkpoint': ['checkpoint'], 'finish-suspend': ['checkpointId'],
-      'checkpoint-failed': ['diagnostic'], 'turn-settled': ['messageId', 'interrupted'], 'assert-suspended': ['checkpoint'], 'assert-deleted': [], 'backup-put': ['checkpoint', 'receipt'], 'backup-get': ['checkpoint'], 'gateway-capability': ['purpose'],
+      'checkpoint-failed': ['diagnostic'], 'turn-settled': ['messageId', 'interrupted', 'diagnostic'], 'assert-suspended': ['checkpoint'], 'assert-deleted': [], 'backup-put': ['checkpoint', 'receipt'], 'backup-get': ['checkpoint'], 'gateway-capability': ['purpose'], 'gateway-failed': ['messageId', 'diagnostic'],
     };
     fields(input, ['lease', ...extras[action]]);
     if (action === 'authorize') {
@@ -114,10 +114,13 @@ export class WorkerAuthorityService {
         const content = await this.options.content.put(lease, Buffer.from(JSON.stringify(input.output)));
         this.active(lease); this.options.store.recordOutput(lease, input.messageId as string, content.ref);
       });
+    } else if (action === 'gateway-failed') {
+      identifier(input.messageId as string);
+      this.options.store.recordGatewayFailure(lease, input.messageId as string, input.diagnostic);
     } else if (action === 'turn-settled') {
       identifier(input.messageId as string); invariant(typeof input.interrupted === 'boolean', 'AUTHORITY_REQUEST', 'Turn outcome is required.', 400);
       if (!input.interrupted) this.options.store.assertTurnOutput(lease, input.messageId as string);
-      this.options.store.finishTurn(lease, input.messageId as string, input.interrupted ? 'interrupted' : 'completed');
+      this.options.store.finishTurn(lease, input.messageId as string, input.interrupted ? 'interrupted' : 'completed', input.diagnostic);
     } else if (action === 'begin-checkpoint') this.options.store.beginCheckpoint(lease);
     else if (action === 'finish-suspend') {
       identifier(input.checkpointId as string); const checkpoint = this.options.store.latestCheckpoint(lease);

@@ -2,6 +2,7 @@ import type { CheckpointRef, Lease, OperationGuard, RuntimeVersion, WorkerProvid
 import { invariant } from '../core/errors.ts';
 import type { CheckpointStore, MutableRoot } from '../storage/checkpoints.ts';
 import { checkpointFailureDiagnostic, type CheckpointFailureDiagnostic, type CheckpointFailureStage } from './checkpoint-diagnostics.ts';
+import { turnFailureDiagnostic, type TurnFailureDiagnostic, type TurnFailureStage } from './turn-diagnostics.ts';
 
 export interface WorkerLifecycle {
   beginCheckpoint(lease: Lease): Promise<void>;
@@ -12,7 +13,7 @@ export interface WorkerLifecycle {
   recordWorkerDestroyed(workerId: string): Promise<void>;
   checkpointFailed?(lease: Lease, diagnostic?: CheckpointFailureDiagnostic): Promise<void>;
   /** Clear the control-plane active-operation record before its checkpoint transaction. */
-  turnSettled?(lease: Lease, messageId: string, outcome: { interrupted: boolean }): Promise<void>;
+  turnSettled?(lease: Lease, messageId: string, outcome: { interrupted: boolean; diagnostic?: TurnFailureDiagnostic }): Promise<void>;
 }
 export interface SupervisorOptions {
   lease: Lease;
@@ -69,22 +70,25 @@ export class WorkerSupervisor {
     invariant(this.currentPhase === 'ready', 'WORKER_BUSY', 'Worker is not admitting turns.');
     this.currentPhase = 'running';
     let turnError: unknown;
+    let stage: TurnFailureStage = 'authorize';
+    let diagnostic: TurnFailureDiagnostic | undefined;
     try {
       await this.active();
+      stage = 'runtime';
       await this.options.runtime.runTurn(messageId, text, this.options.guard);
-    } catch (error) { turnError = error; }
+    } catch (error) { turnError = error; diagnostic = turnFailureDiagnostic(stage, error); }
     let saved: CheckpointRef;
     let checkpointStarted = false;
     try {
-      await this.options.lifecycle.turnSettled?.(this.options.lease, messageId, { interrupted: turnError !== undefined });
+      await this.options.lifecycle.turnSettled?.(this.options.lease, messageId, { interrupted: diagnostic !== undefined, ...(diagnostic ? { diagnostic } : {}) });
       checkpointStarted = true;
-      saved = await this.save(false, turnError !== undefined);
+      saved = await this.save(false, diagnostic !== undefined);
     } catch (error) {
       if (!checkpointStarted) await this.options.lifecycle.checkpointFailed?.(this.options.lease, checkpointFailureDiagnostic('begin', error)).catch(() => undefined);
       this.currentPhase = 'quarantined';
       throw error;
     }
-    if (turnError !== undefined) throw turnError;
+    if (diagnostic !== undefined) throw turnError;
     return saved;
   }
 

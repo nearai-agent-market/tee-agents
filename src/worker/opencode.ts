@@ -4,6 +4,7 @@ import { invariant, PlatformError } from '../core/errors.ts';
 import { runtimeEnvironment, trustedOpenCodeConfig } from './config.ts';
 import type { TrustedRuntimePolicy } from './config.ts';
 import type { ManagedRuntimeBoundary } from './processes.ts';
+import { TurnFailureError, turnFailureDiagnostic, type TurnFailureStage } from './turn-diagnostics.ts';
 
 export interface OpenCodeRuntimeOptions {
   boundary: ManagedRuntimeBoundary;
@@ -117,14 +118,19 @@ export class OpenCodeRuntime implements WorkerRuntime {
     const runtimeMessageId = 'msg_' + createHash('sha256').update(`${this.sessionId}\0${messageId}`).digest('hex');
     invariant(typeof text === 'string' && Buffer.byteLength(text) <= (this.options.maxPromptBytes ?? 256 * 1024), 'RUNTIME_PROMPT_LIMIT', 'Prompt exceeds the runtime limit.');
     this.busy = true;
+    let stage: TurnFailureStage = 'authorize';
     try {
       guard.signal.throwIfAborted(); await guard.assertActive(); guard.signal.throwIfAborted();
+      stage = 'prompt';
       this.success(await this.request('POST', `/api/session/${this.sessionId}/prompt`, { id: runtimeMessageId, text }, guard.signal));
+      stage = 'wait';
       this.success(await this.request('POST', `/api/experimental/session/${this.sessionId}/wait`, undefined, guard.signal, this.options.turnTimeoutMs ?? 120_000));
+      stage = 'outcome';
       const session = this.success(await this.request('GET', `/api/session/${this.sessionId}`, undefined, guard.signal)) as SessionResult;
       await guard.assertActive(); guard.signal.throwIfAborted();
       invariant(session?.data?.outcome === 'succeeded', 'RUNTIME_TURN', 'OpenCode turn did not succeed.', 502);
-    } finally { this.busy = false; }
+    } catch (error) { throw new TurnFailureError(turnFailureDiagnostic(stage, error)); }
+    finally { this.busy = false; }
   }
   /** Bounded history reconciliation; guard is rechecked before returning any model output. */
   async history(guard: OperationGuard, maxMessages = 1000): Promise<unknown[]> {

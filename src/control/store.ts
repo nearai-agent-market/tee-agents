@@ -11,6 +11,8 @@ import { SqlitePoolInventory, poolWorkerTransition } from './pool-inventory.ts';
 import type { BackupReceipt } from '../backup/restic.ts';
 import type { WorkerRpcAction } from '../worker/rpc.ts';
 import { validateCheckpointFailureDiagnostic, type CheckpointFailureDiagnostic } from '../worker/checkpoint-diagnostics.ts';
+import { validateTurnFailureDiagnostic, type RecordedTurnFailure } from '../worker/turn-diagnostics.ts';
+import { validateGatewayFailureDiagnostic, type RecordedGatewayFailure } from '../worker/gateway-diagnostics.ts';
 
 type Row = Record<string, string | number | null>;
 export type ThreadStatus = 'suspended' | 'active' | 'checkpointing' | 'interrupted' | 'deleting' | 'deleted';
@@ -19,7 +21,7 @@ export interface ThreadRecord extends ThreadScope, RuntimeVersion {
   workerId: string | null; checkpointId: string | null; lastActivity: number; activeOperations: number; needsCheckpoint: boolean;
 }
 export interface MessageRecord { id: string; contentRef: string; status: string; duplicate: boolean }
-export interface MessageHistoryRecord { id: string; status: string; createdAt: number; outputRef?: string }
+export interface MessageHistoryRecord { id: string; status: string; createdAt: number; outputRef?: string; failure?: RecordedTurnFailure; gatewayFailure?: RecordedGatewayFailure }
 export interface MessagePage { messages: MessageHistoryRecord[]; nextCursor?: string }
 export interface WorkerEnrollmentRecord { lease: Lease; checkpoint?: CheckpointRef }
 export interface AssignmentBinding extends ThreadScope {
@@ -48,6 +50,10 @@ CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,tenant TEXT NOT NULL,thr
 CREATE INDEX IF NOT EXISTS message_dispatch ON messages(thread,status,created);
 CREATE INDEX IF NOT EXISTS message_history ON messages(tenant,thread);
 CREATE TABLE IF NOT EXISTS message_outputs(message TEXT PRIMARY KEY REFERENCES messages(id),content_ref TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS message_turn_failures(message TEXT PRIMARY KEY REFERENCES messages(id),tenant TEXT NOT NULL,thread TEXT NOT NULL,worker TEXT NOT NULL,generation INTEGER NOT NULL,epoch TEXT NOT NULL,stage TEXT NOT NULL,code TEXT NOT NULL,recorded INTEGER NOT NULL) STRICT;
+CREATE INDEX IF NOT EXISTS message_turn_failure_worker ON message_turn_failures(worker,generation,epoch,recorded);
+CREATE TABLE IF NOT EXISTS message_gateway_failures(message TEXT PRIMARY KEY REFERENCES messages(id),tenant TEXT NOT NULL,thread TEXT NOT NULL,worker TEXT NOT NULL,generation INTEGER NOT NULL,epoch TEXT NOT NULL,stage TEXT NOT NULL,code TEXT NOT NULL,status INTEGER,recorded INTEGER NOT NULL) STRICT;
+CREATE INDEX IF NOT EXISTS message_gateway_failure_worker ON message_gateway_failures(worker,generation,epoch,recorded);
 CREATE TABLE IF NOT EXISTS checkpoint_messages(message TEXT PRIMARY KEY REFERENCES messages(id),checkpoint TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS backup_receipts(id TEXT PRIMARY KEY,tenant TEXT NOT NULL,thread TEXT NOT NULL,digest TEXT NOT NULL,receipt TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS checkpoints(id TEXT PRIMARY KEY,tenant TEXT NOT NULL,thread TEXT NOT NULL REFERENCES threads(id),worker TEXT NOT NULL,generation INTEGER NOT NULL,epoch TEXT NOT NULL,digest TEXT NOT NULL,bytes INTEGER NOT NULL,created INTEGER NOT NULL,interrupted INTEGER NOT NULL) STRICT;
@@ -338,23 +344,65 @@ export class ControlStore {
       after = Number(cursor.position);
     }
     // Acceptance order remains stable when wall time moves backwards or timestamps tie.
-    const rows = this.db.prepare('SELECT m.id,m.status,m.created,o.content_ref FROM messages m LEFT JOIN message_outputs o ON o.message=m.id WHERE m.tenant=? AND m.thread=? AND m.rowid>? ORDER BY m.rowid LIMIT ?').all(scope.tenantId, scope.threadId, after, limit + 1);
-    const messages = rows.slice(0, limit).map(row => ({ id: String(row.id), status: String(row.status), createdAt: Number(row.created), ...(row.status === 'completed' && row.content_ref ? { outputRef: String(row.content_ref) } : {}) }));
+    const rows = this.db.prepare('SELECT m.id,m.status,m.created,o.content_ref,f.stage,f.code,f.generation,f.recorded,g.stage AS g_stage,g.code AS g_code,g.status AS g_status,g.generation AS g_generation,g.recorded AS g_recorded FROM messages m LEFT JOIN message_outputs o ON o.message=m.id LEFT JOIN message_turn_failures f ON f.message=m.id AND f.tenant=m.tenant AND f.thread=m.thread LEFT JOIN message_gateway_failures g ON g.message=m.id AND g.tenant=m.tenant AND g.thread=m.thread WHERE m.tenant=? AND m.thread=? AND m.rowid>? ORDER BY m.rowid LIMIT ?').all(scope.tenantId, scope.threadId, after, limit + 1);
+    const messages = rows.slice(0, limit).map(row => ({ id: String(row.id), status: String(row.status), createdAt: Number(row.created), ...(row.status === 'completed' && row.content_ref ? { outputRef: String(row.content_ref) } : {}), ...(row.stage === null ? {} : { failure: this.turnFailureRecord(row as Row) }), ...(row.g_stage === null ? {} : { gatewayFailure: this.gatewayFailureRecord(row as Row, 'g_') }) }));
     return { messages, ...(rows.length > limit ? { nextCursor: messages.at(-1)!.id } : {}) };
   }
   messages(scope: ThreadScope): MessageHistoryRecord[] { return this.messagePage(scope, { limit: 1000 }).messages; }
   /** Exact read-only reconciliation of a lost message acknowledgment; no prompt or blob reference is exposed. */
   messageRequest(scope: ThreadScope, requestKey: string): Omit<MessageHistoryRecord, 'outputRef'> | undefined {
     identifier(requestKey); this.mutable(scope);
-    const row = this.one('SELECT id,status,created FROM messages WHERE tenant=? AND thread=? AND request_key=?', scope.tenantId, scope.threadId, requestKey);
-    return row ? { id: String(row.id), status: String(row.status), createdAt: Number(row.created) } : undefined;
+    const row = this.one('SELECT m.id,m.status,m.created,f.stage,f.code,f.generation,f.recorded,g.stage AS g_stage,g.code AS g_code,g.status AS g_status,g.generation AS g_generation,g.recorded AS g_recorded FROM messages m LEFT JOIN message_turn_failures f ON f.message=m.id AND f.tenant=m.tenant AND f.thread=m.thread LEFT JOIN message_gateway_failures g ON g.message=m.id AND g.tenant=m.tenant AND g.thread=m.thread WHERE m.tenant=? AND m.thread=? AND m.request_key=?', scope.tenantId, scope.threadId, requestKey);
+    return row ? { id: String(row.id), status: String(row.status), createdAt: Number(row.created), ...(row.stage === null ? {} : { failure: this.turnFailureRecord(row) }), ...(row.g_stage === null ? {} : { gatewayFailure: this.gatewayFailureRecord(row, 'g_') }) } : undefined;
   }
-  finishTurn(lease: Lease, messageId: string, outcome: 'completed' | 'interrupted'): void {
+  private turnFailureRecord(row: Row): RecordedTurnFailure {
+    const diagnostic = validateTurnFailureDiagnostic({ stage: row.stage, code: row.code }), generation = Number(row.generation), recordedAt = Number(row.recorded);
+    invariant(Number.isSafeInteger(generation) && generation > 0 && Number.isSafeInteger(recordedAt) && recordedAt >= 0, 'TURN_DIAGNOSTIC', 'Invalid turn diagnostic metadata.');
+    return { ...diagnostic, generation, recordedAt };
+  }
+  /** Immutable enrollment scopes operator diagnostics, including a quarantined worker. */
+  latestTurnFailure(lease: Lease): (RecordedTurnFailure & { messageId: string }) | undefined {
+    this.assertWorkerBinding(lease);
+    const row = this.one('SELECT message,stage,code,generation,recorded FROM message_turn_failures WHERE worker=? AND tenant=? AND thread=? AND generation=? AND epoch=? ORDER BY recorded DESC,rowid DESC LIMIT 1', lease.workerId, lease.tenantId, lease.threadId, lease.generation, lease.epoch);
+    return row ? { messageId: identifier(String(row.message)), ...this.turnFailureRecord(row) } : undefined;
+  }
+  private gatewayFailureRecord(row: Row, prefix = ''): RecordedGatewayFailure {
+    const status = row[prefix + 'status'];
+    const diagnostic = validateGatewayFailureDiagnostic({ stage: row[prefix + 'stage'], code: row[prefix + 'code'], ...(status === null ? {} : { status }) });
+    const generation = Number(row[prefix + 'generation']), recordedAt = Number(row[prefix + 'recorded']);
+    invariant(Number.isSafeInteger(generation) && generation > 0 && Number.isSafeInteger(recordedAt) && recordedAt >= 0, 'GATEWAY_DIAGNOSTIC', 'Invalid gateway diagnostic metadata.');
+    return { ...diagnostic, generation, recordedAt };
+  }
+  latestGatewayFailure(lease: Lease): (RecordedGatewayFailure & { messageId: string }) | undefined {
+    this.assertWorkerBinding(lease);
+    const row = this.one('SELECT message,stage,code,status,generation,recorded FROM message_gateway_failures WHERE worker=? AND tenant=? AND thread=? AND generation=? AND epoch=? ORDER BY recorded DESC,rowid DESC LIMIT 1', lease.workerId, lease.tenantId, lease.threadId, lease.generation, lease.epoch);
+    return row ? { messageId: identifier(String(row.message)), ...this.gatewayFailureRecord(row) } : undefined;
+  }
+  /** Request captured this exact turn before upstream I/O; late callbacks cannot target a later turn. */
+  recordGatewayFailure(lease: Lease, messageId: string, diagnostic: unknown): void {
+    identifier(messageId);
+    this.tx(() => {
+      const thread = this.assertLease(lease); this.assertWorkerBinding(lease);
+      invariant(this.workerStatus(lease.workerId) === 'leased' && thread.status === 'active', 'WORKER_QUARANTINED', 'Worker admission is closed.');
+      invariant(thread.activeOperations === 1 && this.one("SELECT id FROM messages WHERE id=? AND tenant=? AND thread=? AND status='inflight'", messageId, lease.tenantId, lease.threadId), 'NO_ACTIVE_TURN', 'Gateway failure requires its original active turn.');
+      const safe = validateGatewayFailureDiagnostic(diagnostic), now = this.clock.now();
+      invariant(Number.isSafeInteger(now) && now >= 0, 'GATEWAY_DIAGNOSTIC', 'Invalid gateway diagnostic timestamp.');
+      this.db.prepare('INSERT OR IGNORE INTO message_gateway_failures VALUES (?,?,?,?,?,?,?,?,?,?)').run(messageId, lease.tenantId, lease.threadId, lease.workerId, lease.generation, lease.epoch, safe.stage, safe.code, safe.status ?? null, now);
+    });
+  }
+  finishTurn(lease: Lease, messageId: string, outcome: 'completed' | 'interrupted', diagnostic?: unknown): void {
     this.tx(() => {
       const thread = this.assertLease(lease);
+      const safe = diagnostic === undefined ? undefined : validateTurnFailureDiagnostic(diagnostic);
+      invariant(!safe || outcome === 'interrupted', 'TURN_DIAGNOSTIC', 'Successful turn cannot carry a failure diagnostic.', 400);
+      if (safe) this.assertWorkerBinding(lease);
       invariant(thread.activeOperations > 0, 'NO_ACTIVE_TURN', 'No active turn.');
       const changed = this.db.prepare("UPDATE messages SET status=? WHERE id=? AND thread=? AND tenant=? AND status='inflight'").run(outcome === 'completed' ? 'awaiting_checkpoint' : outcome, messageId, lease.threadId, lease.tenantId);
       invariant(changed.changes === 1, 'NO_ACTIVE_TURN', 'No matching active turn.');
+      if (safe) {
+        const now = this.clock.now(); invariant(Number.isSafeInteger(now) && now >= 0, 'TURN_DIAGNOSTIC', 'Invalid turn diagnostic timestamp.');
+        this.db.prepare('INSERT INTO message_turn_failures VALUES (?,?,?,?,?,?,?,?,?)').run(messageId, lease.tenantId, lease.threadId, lease.workerId, lease.generation, lease.epoch, safe.stage, safe.code, now);
+      }
       this.db.prepare('UPDATE threads SET active_operations=active_operations-1,last_activity=? WHERE id=?').run(this.clock.now(), lease.threadId);
     });
   }
@@ -668,6 +716,8 @@ export class ControlStore {
       this.db.prepare('DELETE FROM worker_rpc_capabilities WHERE worker IN (SELECT worker FROM worker_bindings WHERE tenant=? AND thread=?)').run(scope.tenantId, scope.threadId);
       this.db.prepare('DELETE FROM checkpoint_messages WHERE message IN (SELECT id FROM messages WHERE thread=?)').run(scope.threadId);
       this.db.prepare('DELETE FROM message_outputs WHERE message IN (SELECT id FROM messages WHERE thread=?)').run(scope.threadId);
+      this.db.prepare('DELETE FROM message_turn_failures WHERE tenant=? AND thread=?').run(scope.tenantId, scope.threadId);
+      this.db.prepare('DELETE FROM message_gateway_failures WHERE tenant=? AND thread=?').run(scope.tenantId, scope.threadId);
       this.db.prepare('DELETE FROM messages WHERE thread=?').run(scope.threadId);
       this.db.prepare('DELETE FROM checkpoints WHERE thread=?').run(scope.threadId);
       this.db.prepare('DELETE FROM outbox_reconciliations WHERE id IN (SELECT id FROM outbox WHERE thread=?)').run(scope.threadId);

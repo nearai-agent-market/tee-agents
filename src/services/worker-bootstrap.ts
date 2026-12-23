@@ -21,6 +21,7 @@ import { sameRpcLease, validateRpcLease, WorkerRpcService, type WorkerEnrollment
 import type { WorkerContext } from '../worker/coordinator.ts';
 import type { WorkerLifecycle } from '../worker/supervisor.ts';
 import { createGuestRelay, type GuestRelayOptions } from './relay.ts';
+import type { GatewayFailureDiagnostic } from '../worker/gateway-diagnostics.ts';
 import { createWorkerService } from './worker.ts';
 import { closeTrustedServer, type ServiceTlsIdentity } from './tls.ts';
 
@@ -52,6 +53,7 @@ export interface BootstrapAuthority {
   assertDeleted(lease: Lease): Promise<void>;
   assertEnrollment(enrollment: WorkerEnrollment): Promise<void>;
   recordOutput(lease: Lease, messageId: string, output: unknown): Promise<void>;
+  recordGatewayFailure(lease: Lease, messageId: string, diagnostic: GatewayFailureDiagnostic, signal?: AbortSignal): Promise<void>;
   gatewayCapability(lease: Lease, purpose: 'inference' | 'market', signal?: AbortSignal): Promise<string>;
   lifecycle: WorkerLifecycle;
   close(): void;
@@ -199,12 +201,24 @@ export async function createWorkerBootstrap(options: WorkerBootstrapOptions, dep
       await guard.assertActive();
       checkpoints = await (dependencies.connectCheckpoints ?? RemoteCheckpointStore.connect)({ files, connection: connections.storage, lease: context.lease });
       await guard.assertActive();
+      let activeMessageId: string | undefined;
       relayCapabilities = { inference: randomBytes(32).toString('base64url'), ...(built.source.manifest.tools.includes('market-mcp') ? { market: randomBytes(32).toString('base64url') } : {}) };
       relay = await (dependencies.startRelay ?? startRelay)({ connection: connections.gateway, lease: context.lease, guard, capabilities: relayCapabilities,
         assertActive: async signal => authority(context.lease).assertLease(context.lease, signal),
+        diagnostics: { captureMessageId: () => activeMessageId,
+          record: (messageId, diagnostic, signal) => authority(context.lease).recordGatewayFailure(context.lease, messageId, diagnostic, signal) },
         gatewayCapability: async (lease, purpose, signal) => authority(lease).gatewayCapability(lease, purpose, signal) }, options.relay);
       await guard.assertActive();
-      return await factory.createWorker(context);
+      const resources = await factory.createWorker(context), runtime = resources.runtime;
+      return { ...resources, runtime: {
+        start: (lease, version) => runtime.start(lease, version), stop: () => runtime.stop(), quiesce: () => runtime.quiesce(),
+        runTurn: async (messageId, text, turnGuard) => {
+          invariant(activeMessageId === undefined, 'RUNTIME_BUSY', 'Another turn is already running.');
+          activeMessageId = messageId;
+          try { await runtime.runTurn(messageId, text, turnGuard); }
+          finally { activeMessageId = undefined; }
+        },
+      } };
       } catch (error) { try { await relay?.close(); } finally { checkpoints?.close(); } throw error; }
     },
     recordOutput: async (lease, messageId, output) => authority(lease).recordOutput(lease, messageId, output),

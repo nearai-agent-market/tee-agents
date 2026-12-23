@@ -15,6 +15,7 @@ import { PlatformError } from '../../src/core/errors.ts';
 import { sameRpcLease, type WorkerEnrollment } from '../../src/worker/rpc.ts';
 import type { AttestationPolicy } from '../../src/providers/attestation.ts';
 import { workerEnvironmentDigest } from '../../src/services/worker-config.ts';
+import type { GatewayFailureDiagnostic } from '../../src/worker/gateway-diagnostics.ts';
 
 let certs: string, cert: Buffer, key: Buffer;
 before(async () => {
@@ -47,7 +48,8 @@ async function fixture(t: TestContext, restore = false) {
     checkpoint = await new FileCheckpointStore(options.paths.checkpointRoot).capture({ lease: { ...lease, workerId: 'old-worker', generation: 1 }, version: built.version, interrupted: false, roots: [{ name: 'workspace', directory: workspace }, { name: 'opencode-data', directory: data }], guard: { signal: new AbortController().signal, assertActive: async () => {} } });
   }
   const enrollment: WorkerEnrollment = { operationId: 'enroll', lease, version: built.version, manifestRef: built.manifestRef, ...(checkpoint ? { checkpoint } : {}) };
-  const state = { connects: 0, closedAuthorities: 0, preflight: 0, downloads: 0, storageConnects: 0, storageClosed: 0, relayClosed: 0, starts: 0, stops: 0, suspended: false, deleted: false, committed: undefined as CheckpointRef | undefined, fullEnrollments: 0, factoryOptions: undefined as GuestWorkerFactoryOptions | undefined, relay: undefined as GuestRelayOptions | undefined, failDownload: false };
+  const state = { connects: 0, closedAuthorities: 0, preflight: 0, downloads: 0, storageConnects: 0, storageClosed: 0, relayClosed: 0, starts: 0, stops: 0, suspended: false, deleted: false, committed: undefined as CheckpointRef | undefined, fullEnrollments: 0, factoryOptions: undefined as GuestWorkerFactoryOptions | undefined, relay: undefined as GuestRelayOptions | undefined, failDownload: false,
+    gatewayFailures: [] as { messageId: string; diagnostic: GatewayFailureDiagnostic }[], turnHook: undefined as (() => Promise<void>) | undefined };
   const dependencies: WorkerBootstrapDependencies = {
     readInstanceId: async () => instanceId,
     attester: { attest: async () => ({ attestation: new Uint8Array([0]) }) },
@@ -62,6 +64,7 @@ async function fixture(t: TestContext, restore = false) {
         assertSuspended: async (value, ref) => { assert.ok(sameRpcLease(value, lease)); assert.equal(state.suspended, true); assert.equal(ref.id, state.committed?.id); },
         assertDeleted: async value => { assert.ok(sameRpcLease(value, lease)); if (!state.deleted) throw new PlatformError('DELETE_NOT_STARTED', 'Synthetic absent deletion fence.'); },
         recordOutput: async value => active(value),
+        recordGatewayFailure: async (value, messageId, diagnostic, signal) => { signal?.throwIfAborted(); await active(value); state.gatewayFailures.push({ messageId, diagnostic }); },
         gatewayCapability: async (value, _purpose, signal) => { signal?.throwIfAborted(); await active(value); return 'a'.repeat(43); },
         lifecycle: {
           beginCheckpoint: active, beforeCheckpointCommit: async value => active(value), commitCheckpoint: async (value, ref) => { await active(value); state.committed = ref; },
@@ -86,7 +89,7 @@ async function fixture(t: TestContext, restore = false) {
           const workspace = join(config.stateRoot, 'workspace'), data = join(config.stateRoot, 'data'); await mkdir(workspace, { recursive: true }); await mkdir(data, { recursive: true });
           return { roots: [{ name: 'workspace', directory: workspace }, { name: 'opencode-data', directory: data }], collectOutput: async () => [{ text: 'synthetic result' }], runtime: {
             start: async () => { state.starts++; }, stop: async () => { state.stops++; }, quiesce: async () => { state.stops++; },
-            runTurn: async () => { await writeFile(join(workspace, 'new-turn.txt'), 'continued'); },
+            runTurn: async () => { await state.turnHook?.(); await writeFile(join(workspace, 'new-turn.txt'), 'continued'); },
           } };
         },
         stopAssignedRuntime: async () => { state.stops++; },
@@ -119,6 +122,23 @@ test('bootstrap retains full restore enrollment and restores files before runtim
   assert.equal(await readFile(join(f.options.paths.stateRoot, 'data', 'conversation.txt'), 'utf8'), 'preserved conversation');
   await worker.rpc.execute('turn', { operationId: 'continued', messageId: 'continued', text: 'continue', lease: f.lease }, 'valid-controller-token-123');
   assert.equal(await readFile(join(f.options.paths.stateRoot, 'workspace', 'new-turn.txt'), 'utf8'), 'continued');
+});
+
+test('relay message capture is bound before runtime I/O and cleared on success and failed turn', async t => {
+  const f = await fixture(t), worker = await createWorkerBootstrap(f.options, f.dependencies); t.after(() => worker.close());
+  await worker.rpc.execute('enroll', f.enrollment, 'valid-controller-token-123');
+  const diagnostics = f.state.relay?.diagnostics; assert(diagnostics); assert.equal(diagnostics.captureMessageId(), undefined);
+  let captured: string | undefined;
+  f.state.turnHook = async () => {
+    captured = diagnostics.captureMessageId(); assert.equal(captured, 'first');
+    await diagnostics.record(captured, { stage: 'upstream', code: 'INFERENCE_RESPONSE', status: 502 }, new AbortController().signal);
+  };
+  await worker.rpc.execute('turn', { operationId: 'first', messageId: 'first', text: 'synthetic', lease: f.lease }, 'valid-controller-token-123');
+  assert.equal(diagnostics.captureMessageId(), undefined); assert.equal(captured, 'first');
+  assert.deepEqual(f.state.gatewayFailures, [{ messageId: 'first', diagnostic: { stage: 'upstream', code: 'INFERENCE_RESPONSE', status: 502 } }]);
+  f.state.turnHook = async () => { assert.equal(diagnostics.captureMessageId(), 'second'); assert.equal(captured, 'first'); throw new PlatformError('RUNTIME_TURN', 'synthetic runtime failure'); };
+  await assert.rejects(worker.rpc.execute('turn', { operationId: 'second', messageId: 'second', text: 'synthetic', lease: f.lease }, 'valid-controller-token-123'), { code: 'RUNTIME_TURN' });
+  assert.equal(diagnostics.captureMessageId(), undefined);
 });
 test('bootstrap restart health preserves spent assignment and does not replay a failed package enrollment', async t => {
   const f = await fixture(t); f.state.failDownload = true;

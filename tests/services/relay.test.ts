@@ -12,7 +12,7 @@ import type { AddressInfo } from 'node:net';
 import type { Lease } from '../../src/core/contracts.ts';
 import { invariant } from '../../src/core/errors.ts';
 import { channelReportData, type AttestationPolicy } from '../../src/providers/attestation.ts';
-import { createGuestRelay } from '../../src/services/relay.ts';
+import { createGuestRelay, type GuestRelayOptions } from '../../src/services/relay.ts';
 
 // Real local HTTP -> verified TLS transport, with a synthetic verifier verdict only.
 // No live Phala, inference, Market service or account credential is used.
@@ -38,6 +38,7 @@ function deferred<T = void>() {
 async function fixture(t: TestContext, options: {
   invalidEvidence?: boolean; dropMarket?: boolean; maxRequestBytes?: number; maxResponseBytes?: number; maxConcurrent?: number; timeoutMs?: number;
   beforeReply?: () => Promise<void>; beforeEvidence?: () => Promise<void>; reply?: string; capability?: () => Promise<string>;
+  status?: number; diagnostics?: GuestRelayOptions['diagnostics'];
 } = {}) {
   const spki = new X509Certificate(cert).publicKey.export({ type: 'spki', format: 'der' });
   const requests: { path: string; headers: http.IncomingHttpHeaders; body: string }[] = [], events: string[] = [];
@@ -55,7 +56,7 @@ async function fixture(t: TestContext, options: {
     events.push('protected'); reached.resolve();
     if (options.dropMarket && url.pathname === '/mcp') { response.destroy(); return; }
     await options.beforeReply?.();
-    response.writeHead(200, { 'content-type': 'application/json', 'x-upstream-private': 'must-not-forward' }).end(options.reply ?? '{"result":"synthetic private output"}');
+    response.writeHead(options.status ?? 200, { 'content-type': 'application/json', 'x-upstream-private': 'must-not-forward' }).end(options.reply ?? '{"result":"synthetic private output"}');
   });
   const verifier = http.createServer(async (request, response) => {
     let body = ''; for await (const chunk of request) body += String(chunk);
@@ -68,6 +69,7 @@ async function fixture(t: TestContext, options: {
     gatewayCapability: async (actual, purpose) => { assert.deepEqual(actual, lease); issued++; events.push(`capability:${purpose}`); capabilityReached.resolve(); return options.capability ? options.capability() : `synthetic-upstream-capability-${issued}`; },
     ...(options.maxRequestBytes === undefined ? {} : { maxRequestBytes: options.maxRequestBytes }), ...(options.maxResponseBytes === undefined ? {} : { maxResponseBytes: options.maxResponseBytes }),
     ...(options.maxConcurrent === undefined ? {} : { maxConcurrent: options.maxConcurrent }), ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+    ...(options.diagnostics === undefined ? {} : { diagnostics: options.diagnostics }),
   });
   const local = await listen(relay.server);
   t.after(async () => {
@@ -163,4 +165,57 @@ test('late capability acknowledgement cannot forward a cancelled request', async
   assert.equal(JSON.parse(result.body).error.code, 'RELAY_CANCELLED');
   release.resolve('synthetic-late-upstream-capability'); await new Promise<void>(resolve => setImmediate(resolve));
   assert.equal(f.requests.filter(request => request.path === '/v1/chat/completions').length, 0);
+});
+
+test('gateway failure captures the runtime message before evidence I/O and excludes error text', async t => {
+  let current = 'original-message', captures = 0;
+  const observations: unknown[] = [];
+  const f = await fixture(t, { status: 502, reply: JSON.stringify({ error: { code: 'INFERENCE_VERIFICATION', message: 'synthetic private upstream detail' } }),
+    beforeEvidence: async () => { current = 'next-message'; },
+    diagnostics: { captureMessageId: () => { captures++; return current; }, record: async (id, value) => { observations.push({ id, ...value }); } },
+  });
+  assert.equal((await f.send()).status, 502); assert.equal(captures, 1);
+  assert.deepEqual(observations, [{ id: 'original-message', stage: 'upstream', code: 'INFERENCE_VERIFICATION', status: 502 }]);
+  assert.equal(f.requests.filter(request => request.path === '/v1/chat/completions').length, 1);
+});
+test('failed evidence records only the finite connection failure without requesting a capability', async t => {
+  const observations: unknown[] = [];
+  const f = await fixture(t, { invalidEvidence: true, diagnostics: { captureMessageId: () => 'message', record: async (id, value) => { observations.push({ id, ...value }); } } });
+  assert.equal((await f.send()).status, 409);
+  assert.deepEqual(observations, [{ id: 'message', stage: 'connect', code: 'ATTESTATION_REJECTED' }]); assert.equal(f.issued, 0);
+});
+test('successful, unbound and Market requests do not create inference failure observations', async t => {
+  let captures = 0, records = 0;
+  const diagnostics = { captureMessageId: () => { captures++; return undefined; }, record: async () => { records++; } };
+  const success = await fixture(t, { diagnostics }); assert.equal((await success.send()).status, 200);
+  const failed = await fixture(t, { status: 502, diagnostics }); assert.equal((await failed.send()).status, 502);
+  assert.equal((await failed.send('/mcp', { token: capabilities.market })).status, 502);
+  assert.equal(captures, 2); assert.equal(records, 0);
+});
+test('a rejected diagnostic write preserves the primary gateway failure and is never retried', async t => {
+  let records = 0;
+  const f = await fixture(t, { status: 429, reply: '{"error":{"code":"INFERENCE_QUEUE_FULL"}}',
+    diagnostics: { captureMessageId: () => 'message', record: async () => { records++; throw new Error('private callback detail'); } },
+  });
+  const response = await f.send(); assert.equal(response.status, 429); assert.equal(JSON.parse(response.body).error.code, 'INFERENCE_QUEUE_FULL');
+  assert.equal(records, 1); assert.equal(response.body.includes('callback'), false);
+});
+test('lease revocation during diagnostic persistence prevents forwarding the upstream body', async t => {
+  let revoke = () => {}, records = 0;
+  const f = await fixture(t, { status: 502, reply: '{"error":{"code":"INFERENCE_UPSTREAM","message":"synthetic private upstream detail"}}',
+    diagnostics: { captureMessageId: () => 'message', record: async () => { records++; revoke(); } },
+  }); revoke = f.revoke;
+  const response = await f.send(); assert.equal(JSON.parse(response.body).error.code, 'STALE_LEASE');
+  assert.equal(response.body.includes('upstream detail'), false); assert.equal(records, 1);
+});
+test('a stalled diagnostic callback is bounded independently of a longer relay deadline', async t => {
+  let signal: AbortSignal | undefined, records = 0;
+  const entered = deferred();
+  const f = await fixture(t, { timeoutMs: 5000, status: 502, reply: '{"error":{"code":"INFERENCE_UPSTREAM"}}',
+    diagnostics: { captureMessageId: () => 'message', record: async (_id, _value, supplied) => { records++; signal = supplied; entered.resolve(); await new Promise(() => {}); } },
+  });
+  const running = f.send(); await entered.promise;
+  const response = await Promise.race([running, sleep(3000).then(() => undefined)]);
+  assert(response); assert.equal(records, 1); assert.equal(signal?.aborted, true);
+  assert.equal(response.status, 502); assert.equal(JSON.parse(response.body).error.code, 'INFERENCE_UPSTREAM');
 });

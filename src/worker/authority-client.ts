@@ -8,6 +8,8 @@ import { connectVerifiedDestination, type ConnectionOptionsVerified, type Verifi
 import { sameRpcLease, validateRpcLease, type WorkerEnrollment, type WorkerRpcAction } from './rpc.ts';
 import type { WorkerLifecycle } from './supervisor.ts';
 import { validateCheckpointFailureDiagnostic } from './checkpoint-diagnostics.ts';
+import { validateTurnFailureDiagnostic } from './turn-diagnostics.ts';
+import { validateGatewayFailureDiagnostic, type GatewayFailureDiagnostic } from './gateway-diagnostics.ts';
 
 export interface WorkerAuthorityClientOptions {
   connection: ConnectionOptionsVerified;
@@ -90,6 +92,9 @@ export class WorkerAuthorityClient {
   async assertDeleted(lease: Lease): Promise<void> { await this.request('assert-deleted', lease); }
   async assertEnrollment(enrollment: WorkerEnrollment): Promise<void> { await this.request('assert-enrollment', enrollment.lease, { enrollment }); }
   async recordOutput(lease: Lease, messageId: string, output: unknown): Promise<void> { await this.request('record-output', lease, { messageId, output }); }
+  async recordGatewayFailure(lease: Lease, messageId: string, diagnostic: GatewayFailureDiagnostic, signal?: AbortSignal): Promise<void> {
+    await this.request('gateway-failed', lease, { messageId, diagnostic: validateGatewayFailureDiagnostic(diagnostic) }, signal);
+  }
   async gatewayCapability(lease: Lease, purpose: 'inference' | 'market', signal?: AbortSignal): Promise<string> {
     const result = await this.request('gateway-capability', lease, { purpose }, signal);
     invariant(typeof result.capability === 'string' && /^[A-Za-z0-9_-]{43}$/.test(result.capability), 'AUTHORITY_RESPONSE', 'Authority returned an invalid gateway capability.', 502);
@@ -102,7 +107,7 @@ export class WorkerAuthorityClient {
     finishSuspend: async (lease, checkpointId) => { await this.request('finish-suspend', lease, { checkpointId }); },
     recordWorkerDestroyed: async () => { throw new PlatformError('CONTROLLER_ONLY', 'Infrastructure destruction is owned by the controller.', 403); },
     checkpointFailed: async (lease, diagnostic) => { await this.request('checkpoint-failed', lease, diagnostic === undefined ? {} : { diagnostic: validateCheckpointFailureDiagnostic(diagnostic) }); },
-    turnSettled: async (lease, messageId, outcome) => { await this.request('turn-settled', lease, { messageId, interrupted: outcome.interrupted }); },
+    turnSettled: async (lease, messageId, outcome) => { await this.request('turn-settled', lease, { messageId, interrupted: outcome.interrupted, ...(outcome.diagnostic ? { diagnostic: validateTurnFailureDiagnostic(outcome.diagnostic) } : {}) }); },
   };
   readonly receipts: BackupReceipts = {
     put: async (checkpoint, receipt) => { await this.request('backup-put', this.options.lease, { checkpoint, receipt }); },

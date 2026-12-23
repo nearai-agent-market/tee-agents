@@ -204,7 +204,7 @@ export class ThreadRunner {
               await this.options.onOutput!(current, messageId, output);
               await guard.assertActive();
             }
-            this.options.store.finishTurn(current, messageId, outcome.interrupted ? 'interrupted' : 'completed');
+            this.options.store.finishTurn(current, messageId, outcome.interrupted ? 'interrupted' : 'completed', outcome.diagnostic);
           },
         },
       });

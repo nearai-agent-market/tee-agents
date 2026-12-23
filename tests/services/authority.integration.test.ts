@@ -144,6 +144,23 @@ test('actual verified supervisor TLS carries only the finite checkpoint diagnost
   assert.equal(f.observed.filter(item => item.path === '/v1/worker-authority/checkpoint-failed').length, 2);
 });
 
+test('verified supervisor TLS persists original turn failure separately before checkpoint failure', async t => {
+  const f = await fixture(t), client = await WorkerAuthorityClient.connect({ connection: f.connection, lease: f.lease }); t.after(() => client.close());
+  const message = f.store.acceptMessage(f.lease, 'failed-turn', version.packageDigest, 'input'); f.store.nextMessage(f.lease);
+  await client.recordGatewayFailure(f.lease, message.id, { stage: 'upstream', code: 'INFERENCE_UPSTREAM', status: 502 });
+  const diagnostic = { stage: 'wait' as const, code: 'OPERATION_TIMEOUT' };
+  await assert.rejects(client.lifecycle.turnSettled!(f.lease, message.id, { interrupted: true, diagnostic: { ...diagnostic, code: 'PRIVATE_TOKEN_SYNTHETIC' } }), { code: 'TURN_DIAGNOSTIC' });
+  assert.equal(f.observed.filter(item => item.path === '/v1/worker-authority/turn-settled').length, 0);
+  await client.lifecycle.turnSettled!(f.lease, message.id, { interrupted: true, diagnostic });
+  await client.lifecycle.beginCheckpoint(f.lease);
+  await client.lifecycle.checkpointFailed!(f.lease, { stage: 'capture', code: 'BACKUP_CAPACITY' });
+  assert.equal(f.store.latestTurnFailure(f.lease)?.code, 'OPERATION_TIMEOUT');
+  assert.equal(f.store.latestGatewayFailure(f.lease)?.code, 'INFERENCE_UPSTREAM');
+  assert.equal(f.store.checkpointFailure(f.lease)?.code, 'BACKUP_CAPACITY');
+  assert.equal(f.observed.filter(item => item.path === '/v1/worker-authority/turn-settled').length, 1);
+  await assert.rejects(client.recordGatewayFailure(f.lease, message.id, { stage: 'upstream', code: 'INFERENCE_RESPONSE', status: 502 }), { code: 'WORKER_QUARANTINED' });
+});
+
 for (const operation of ['gateway-capability', 'assert-lease'] as const) test(`cancelling ${operation} closes its actual authority TLS request without retry`, async t => {
   const f = await fixture(t, { stall: operation });
   const client = await WorkerAuthorityClient.connect({ connection: f.connection, lease: f.lease }); t.after(() => client.close());

@@ -105,6 +105,8 @@ export class OperatorPoolService {
     return { tenantId: identifier(lease.tenantId), threadId: identifier(lease.threadId), generation: finite(lease.generation), threadStatus: thread.status,
       currentWorkerId: thread.workerId === null ? null : canonicalManagementId(thread.workerId), activeOperations: finite(thread.activeOperations), needsCheckpoint: thread.needsCheckpoint,
       checkpointFailure: store.checkpointFailure(lease) ?? null,
+      latestTurnFailure: store.latestTurnFailure(lease) ?? null,
+      latestGatewayFailure: store.latestGatewayFailure(lease) ?? null,
       enrollmentCheckpoint: enrollment.checkpoint ? { id: identifier(enrollment.checkpoint.id), digest: digest(enrollment.checkpoint.digest), generation: finite(enrollment.checkpoint.generation) } : null,
       latestThreadCheckpoint: checkpoint ? { id: identifier(checkpoint.id), generation: finite(checkpoint.generation), interrupted: checkpoint.interrupted, backupReceiptPresent } : null };
   }

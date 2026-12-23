@@ -7,7 +7,8 @@ import { ControlStore } from '../../src/control/store.ts';
 import { ThreadContentStore, ThreadLocks } from '../../src/control/content.ts';
 import { FileCheckpointStore } from '../../src/storage/checkpoints.ts';
 import type { CheckpointRef, Lease, OperationGuard, RuntimeVersion, ThreadScope } from '../../src/core/contracts.ts';
-import { invariant } from '../../src/core/errors.ts';
+import { invariant, PlatformError } from '../../src/core/errors.ts';
+import { TurnFailureError } from '../../src/worker/turn-diagnostics.ts';
 import type { WorkerContext } from '../../src/worker/coordinator.ts';
 import { WorkerRpcService, type WorkerRpcAction, type WorkerRpcResult } from '../../src/worker/rpc.ts';
 import { RemoteThreadRunner, type RemoteThreadRunnerOptions, type RemoteThreadClient } from '../../src/worker/remote-coordinator.ts';
@@ -90,8 +91,8 @@ async function fixture(t: TestContext) {
           beforeCheckpointCommit: async (_lease, ref) => beforeCommit?.(ref),
           commitCheckpoint: async (lease, ref) => { await assertActive(lease); store.commitCheckpoint(lease, ref); events.push(`commit:${lease.workerId}`); },
           finishSuspend: async (lease, id) => { await assertActive(lease); store.finishSuspend(lease, id); events.push(`suspended:${lease.workerId}`); },
-          checkpointFailed: async lease => { store.checkpointFailed(lease); },
-          turnSettled: async (lease, id, outcome) => { await assertActive(lease); store.finishTurn(lease, id, outcome.interrupted ? 'interrupted' : 'completed'); },
+          checkpointFailed: async (lease, diagnostic) => { store.checkpointFailed(lease, diagnostic); },
+          turnSettled: async (lease, id, outcome) => { await assertActive(lease); store.finishTurn(lease, id, outcome.interrupted ? 'interrupted' : 'completed', outcome.diagnostic); },
           recordWorkerDestroyed: async () => { assert.fail('Remote worker must not own infrastructure destruction.'); },
         },
       });
@@ -178,6 +179,22 @@ test('failed remote checkpoint preserves worker and hides output without re-runn
   assert.equal(f.store.latestCheckpoint(f.scope), undefined);
   await f.persist('second', 'two');
   await assert.rejects(runner.dispatch(f.scope), { code: 'WORKER_QUARANTINED' });
+  assert.equal(f.turns.length, 1); assert.equal(f.events.some(event => event.startsWith('destroy:')), false);
+});
+
+test('remote quarantine keeps original turn diagnostic and later backup failure without replay', async t => {
+  const f = await fixture(t); f.worker('worker-a');
+  f.setTurnHook(async () => { throw new TurnFailureError({ stage: 'wait', code: 'OPERATION_TIMEOUT' }); });
+  f.setBeforeCommit(async () => { throw new PlatformError('BACKUP_CAPACITY', 'synthetic private backup reason'); });
+  const runner = f.runner(); await f.persist('first', 'synthetic input');
+  await assert.rejects(runner.dispatch(f.scope), { code: 'BACKUP_CAPACITY' });
+  const lease = f.contexts[0]!.lease;
+  assert.equal(f.store.latestTurnFailure(lease)?.code, 'OPERATION_TIMEOUT');
+  assert.equal(f.store.checkpointFailure(lease)?.code, 'BACKUP_CAPACITY');
+  assert.equal(f.store.messages(f.scope)[0]?.status, 'interrupted');
+  await runner.close(); f.reopen();
+  assert.equal(f.store.latestTurnFailure(lease)?.stage, 'wait'); assert.equal(f.store.checkpointFailure(lease)?.stage, 'backup');
+  await assert.rejects(f.runner().resume(f.scope), { code: 'RECOVERY_REQUIRED' });
   assert.equal(f.turns.length, 1); assert.equal(f.events.some(event => event.startsWith('destroy:')), false);
 });
 

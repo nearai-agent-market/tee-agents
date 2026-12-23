@@ -2,8 +2,9 @@ import { timingSafeEqual } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import type { Lease, OperationGuard } from '../core/contracts.ts';
 import { invariant, PlatformError, publicError } from '../core/errors.ts';
-import { positiveInteger } from '../core/validate.ts';
+import { identifier, positiveInteger } from '../core/validate.ts';
 import { connectVerifiedDestination, type ConnectionOptionsVerified } from '../providers/channel.ts';
+import { gatewayFailureDiagnostic, gatewayResponseFailure, type GatewayFailureDiagnostic, type GatewayFailureStage } from '../worker/gateway-diagnostics.ts';
 
 export interface GuestRelayOptions {
   connection: ConnectionOptionsVerified;
@@ -18,6 +19,11 @@ export interface GuestRelayOptions {
   maxRequestBytes?: number;
   maxResponseBytes?: number;
   timeoutMs?: number;
+  /** Trusted runtime identity is captured before any await, never read from the agent request. */
+  diagnostics?: {
+    captureMessageId(): string | undefined;
+    record(messageId: string, diagnostic: GatewayFailureDiagnostic, signal: AbortSignal): Promise<void>;
+  };
 }
 function matches(actual: string | undefined, expected: string | undefined): boolean {
   if (!expected || !actual?.startsWith('Bearer ')) return false;
@@ -51,6 +57,8 @@ export function createGuestRelay(options: GuestRelayOptions): { server: Server; 
       invariant(request.method === 'POST', 'METHOD_NOT_ALLOWED', 'Only POST is supported.', 405);
       invariant(request.headers.origin === undefined && request.headers['content-encoding'] === undefined && request.headers['content-type']?.split(';')[0]?.trim() === 'application/json', 'INVALID_REQUEST', 'Expected a direct JSON gateway request.', 400);
       invariant(!closing.signal.aborted && active < maxConcurrent, 'RELAY_CAPACITY', 'The guest relay is unavailable.', 503);
+      const captured = purpose === 'inference' ? options.diagnostics?.captureMessageId() : undefined;
+      const messageId = captured === undefined ? undefined : identifier(captured);
       const declared = request.headers['content-length'];
       invariant(declared === undefined || (/^\d+$/.test(declared) && Number(declared) <= requestLimit), 'REQUEST_TOO_LARGE', 'Request exceeds its byte limit.', 413);
       active++;
@@ -62,15 +70,26 @@ export function createGuestRelay(options: GuestRelayOptions): { server: Server; 
       const terminate = () => { if (!request.complete) request.destroy(); };
       signal.addEventListener('abort', terminate, { once: true });
       const check = async () => { signal.throwIfAborted(); await cancellable(options.assertActive ? options.assertActive(signal) : options.guard.assertActive(), signal); signal.throwIfAborted(); };
+      let stage: GatewayFailureStage = 'authorize', diagnosticAttempted = false;
+      const record = async (diagnostic: GatewayFailureDiagnostic) => {
+        if (messageId === undefined || !options.diagnostics || diagnosticAttempted || signal.aborted) return;
+        diagnosticAttempted = true;
+        const boundedSignal = AbortSignal.any([signal, AbortSignal.timeout(2000)]);
+        // Metadata failure never replaces the gateway error. The authority owns
+        // the final exact-message/lease check; no callback is retried.
+        try { await cancellable(options.diagnostics.record(messageId, diagnostic, boundedSignal), boundedSignal); } catch { /* Preserve primary failure. */ }
+      };
       try {
         await check();
         const chunks: Buffer[] = []; let size = 0;
         for await (const chunk of request) { signal.throwIfAborted(); const bytes = Buffer.from(chunk); size += bytes.length; invariant(size <= requestLimit, 'REQUEST_TOO_LARGE', 'Request exceeds its byte limit.', 413); chunks.push(bytes); }
         // Verify before requesting a fresh upstream capability. Neither the local
         // capability nor caller-selected routing headers are forwarded upstream.
+        stage = 'connect';
         const destination = await connectVerifiedDestination({ ...options.connection, signal, maxResponseBytes: responseLimit, requestTimeoutMs: timeoutMs, identityLifetimeMs: timeoutMs });
         try {
           await check();
+          stage = 'capability';
           const capability = await cancellable(options.gatewayCapability(options.lease, purpose, signal), signal);
           invariant(typeof capability === 'string' && capability.length >= 16 && capability.length <= 4096 && !/[\r\n\0]/.test(capability), 'RELAY_CAPABILITY', 'The upstream capability is invalid.', 503);
           await check();
@@ -80,14 +99,21 @@ export function createGuestRelay(options: GuestRelayOptions): { server: Server; 
             headers['mcp-protocol-version'] = '2025-06-18';
           }
           // A lost response may represent an executed Market mutation. Never retry.
+          stage = 'upstream';
           const upstream = await destination.request(request.url!, { method: 'POST', headers, body: Buffer.concat(chunks), signal });
           const body = Buffer.from(await upstream.arrayBuffer());
           const contentType = upstream.headers.get('content-type');
+          stage = 'response';
           invariant(body.length <= responseLimit && (body.length === 0 || contentType?.startsWith('application/json') || (purpose === 'inference' && contentType?.startsWith('text/event-stream'))), 'RELAY_RESPONSE', 'Gateway response is invalid.', 502);
           await check();
+          if (purpose === 'inference' && upstream.status >= 400 && messageId !== undefined) {
+            await record(gatewayResponseFailure(upstream.status, body)); await check();
+          }
           invariant(!response.destroyed && !response.headersSent, 'RELAY_CANCELLED', 'The guest request was cancelled.', 503);
           response.writeHead(upstream.status, { 'content-type': contentType ?? 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' }).end(body);
         } finally { destination.close(); }
+      } catch (error) {
+        await record(gatewayFailureDiagnostic(stage, error)); throw error;
       } finally { active--; signal.removeEventListener('abort', terminate); request.removeListener('aborted', abort); response.removeListener('close', closed); }
     })().catch(error => {
       const safe = publicError(error);

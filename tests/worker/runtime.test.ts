@@ -74,10 +74,30 @@ test('only declared pinned instructions and platform Market/browser MCP servers 
 
 test('guard blocks prompt submission and blocks output after revocation', async () => {
   const f = fixture(); await f.runtime.start(lease, version);
-  await assert.rejects(f.runtime.runTurn('msg_stable', 'input', { ...guard, assertActive: async () => { throw new Error('fenced'); } }), /fenced/);
+  await assert.rejects(f.runtime.runTurn('msg_stable', 'input', { ...guard, assertActive: async () => { throw new Error('fenced'); } }), { code: 'UNKNOWN', diagnostic: { stage: 'authorize', code: 'UNKNOWN' } });
   assert.equal(f.calls.filter(c => c.route.endsWith('/prompt')).length, 0);
   let count = 0;
   await assert.rejects(f.runtime.history({ ...guard, assertActive: async () => { if (++count > 1) throw new Error('fenced'); } }), /fenced/);
+});
+
+for (const stage of ['prompt', 'wait', 'outcome'] as const) test(`runtime preserves only finite ${stage} failure before checkpoint`, async () => {
+  const f = fixture(); let turning = false;
+  const runtime = new OpenCodeRuntime({ boundary: f.boundary, baseURL: 'http://127.0.0.1:19496/', policy, fetch: async (input, init) => {
+    const url = new URL(String(input));
+    if (turning && ((stage === 'prompt' && url.pathname.endsWith('/prompt')) || (stage === 'wait' && url.pathname.endsWith('/wait'))
+      || (stage === 'outcome' && init?.method === 'GET' && url.pathname.startsWith('/api/session/')))) {
+      if (stage === 'wait') throw new DOMException('private upstream timeout text', 'TimeoutError');
+      return Response.json({ private: 'private upstream response' }, { status: 503 });
+    }
+    return f.fetcher(input, init);
+  } });
+  await runtime.start(lease, version); turning = true;
+  const code = stage === 'wait' ? 'OPERATION_TIMEOUT' : 'RUNTIME_API_ERROR';
+  await assert.rejects(runtime.runTurn('message', 'synthetic input', guard), error => {
+    assert.deepEqual((error as { diagnostic: unknown }).diagnostic, { stage, code });
+    assert.equal(JSON.stringify(error).includes('private upstream'), false); return true;
+  });
+  assert.equal(f.calls.filter(call => call.route.endsWith('/prompt')).length, stage === 'prompt' ? 0 : 1);
 });
 
 test('API failure does not substitute for the process barrier, and barrier failure prevents quiescence', async () => {
