@@ -57,7 +57,7 @@ export function validateControlConfiguration(raw: unknown, configPath: string): 
   fields(raw.readiness, ['verifierOrigin', 'caPath', 'evidenceTimeoutMs', 'healthTimeoutMs', 'readyLifetimeMs']);
   fields(raw.phala, ['apiKeyPath', 'workspace', 'templatePath', 'routing', 'apiTimeoutMs', 'provisionTimeoutMs', 'inventory']);
   fields(raw.bootstrap, ['templatePath', 'pinnedKmsSigningKey', 'keyEvidence', 'timeoutMs']);
-  fields(raw.pool, ['maxLive', 'desiredReady'], ['maxProvisionConcurrency', 'maxReadinessConcurrency', 'maxDestroyConcurrency', 'maxProvisionAttempts', 'maxReadinessAttempts', 'maxDestroyAttempts', 'retryBaseMs', 'retryMaxMs', 'inventoryMaxAgeMs', 'readinessRefreshAheadMs', 'discoveryTimeoutMs', 'operationRecoveryDelayMs']);
+  fields(raw.pool, ['maxLive', 'desiredReady'], ['maxWorkers', 'maxProvisionConcurrency', 'maxReadinessConcurrency', 'maxDestroyConcurrency', 'maxProvisionAttempts', 'maxReadinessAttempts', 'maxDestroyAttempts', 'retryBaseMs', 'retryMaxMs', 'inventoryMaxAgeMs', 'readinessRefreshAheadMs', 'discoveryTimeoutMs', 'operationRecoveryDelayMs']);
   const backupFields = ['rootEpoch', 'appEpoch', 'binary', 'timeoutMs', 'maxParallel'];
   invariant(raw.backup && typeof raw.backup === 'object' && !Array.isArray(raw.backup), 'CONTROL_CONFIG', 'Explicit backup configuration is required.');
   if ('kind' in raw.backup && raw.backup.kind === 's3') fields(raw.backup, [...backupFields, 'kind', 'credentialsPath', 'endpoint', 'bucket', 'prefix', 'region', 'pageSize', 'maxPages', 'maxEntries']);

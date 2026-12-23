@@ -2,7 +2,7 @@
 
 OpenCode agent hosting with durable threads, disposable workers, and adapters for Phala confidential VMs and NEAR AI confidential inference.
 
-**Status: preproduction implementation.** Local execution and failure handling are tested. Separate live worker/control startup, public confidential inference and cloud backup checks have passed; end-to-end agent execution and the current 11-session acceptance check remain required. The original 50-session check is deferred. This repository does not yet provide a deployed confidential hosting service. See the [live check results](docs/operations/live-service-preflight-2026-12-22.md).
+**Status: preproduction implementation.** Local execution and failure handling are tested. Live public-fixture checks exercised 11 sessions and fresh-worker restoration; this does not establish full production acceptance or the deferred 50-session capacity target. This repository does not yet provide a persistent deployed confidential hosting service. See the [live check results](docs/operations/live-service-preflight-2026-12-22.md) and [readiness requirements](docs/operations/production-readiness.md).
 
 A thread keeps its conversation and files after its worker stops. While active, it owns one worker exclusively. Follow-up turns reuse that worker; suspension saves a consistent checkpoint and destroys it. Resumption creates a fresh worker from the saved checkpoint. Used workers never return to the warm pool.
 
@@ -88,6 +88,6 @@ production benchmark.
 - Local storage is ordinary host storage. Restic provides encrypted independent checkpoint backups; queued message payloads and control metadata need an independent production durability/recovery composition before a production acknowledgement guarantee can be made.
 - Only one control owner is supported. A control restart does not blindly replay a previously running turn. Recovery fences uncertain work and may require operator reconciliation.
 
-Deployment contracts: [Phala](deploy/phala/README.md), [warm pool](docs/operations/pool.md), [inference gateway](src/inference/README.md), [Market MCP](src/market/README.md), [Red Timmy migration](docs/engineering/red-timmy-package.md).
+Deployment contracts: [Phala](deploy/phala/README.md), [warm pool](docs/operations/pool.md), [persistent pilot](docs/operations/persistent-pilot.md), [inference gateway](src/inference/README.md), [Market MCP](src/market/README.md), [Red Timmy migration](docs/engineering/red-timmy-package.md).
 
 Do not commit credentials, private repositories, state directories, logs or live evidence captures. Run `python3 scripts/scan-publication.py` before publishing changes. CI requires no secrets.

@@ -37,6 +37,8 @@ export interface ReserveWorkerInput {
   releaseId: string;
   now: number;
   maxLive: number;
+  /** All non-destroyed owned workers, including prior releases and quarantine. */
+  maxWorkers?: number;
   desiredPipeline: number;
   maxProvisioning: number;
   maxInventoryAgeMs: number;
@@ -62,7 +64,7 @@ export interface PoolInventory {
   update(id: string, revision: number, patch: PoolUpdate): Promise<PoolEntry | undefined>;
   /** Atomically update the pool row AND allocator eligibility, checking revision and unspent state. */
   markReady(id: string, revision: number, proof: ReadinessProof): Promise<PoolEntry | undefined>;
-  /** While draining, atomically fence an owned booting/ready worker that has never had any tenant binding. */
+  /** Atomically retire never-assigned workers while draining or before verified TLS expiry. */
   retireUnused(id: string, revision: number, releaseId: string): Promise<PoolEntry | undefined>;
   setMode(mode: 'active' | 'draining'): Promise<void>;
 }

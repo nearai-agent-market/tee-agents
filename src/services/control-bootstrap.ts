@@ -181,7 +181,10 @@ export function createControlBootstrap(options: ControlBootstrapOptions, atteste
     tickRunning ??= (async () => {
       // Local fencing must keep working when management listing is slow or rate-limited.
       store.expireLeases();
-      for (const scope of store.pendingScopes()) schedule(scope, () => runner.dispatch(scope));
+      const expiring = store.expiringWorkerCandidates();
+      const retiring = new Set(expiring.map(scope => `${scope.tenantId}/${scope.threadId}`));
+      for (const scope of expiring) schedule(scope, () => runner.suspend(scope));
+      for (const scope of store.pendingScopes()) if (!retiring.has(`${scope.tenantId}/${scope.threadId}`)) schedule(scope, () => runner.dispatch(scope));
       for (const scope of store.idleCandidates(idleTimeout)) schedule(scope, () => runner.suspend(scope));
       const snapshot = await store.pool.snapshot(); if (closing) return;
       await inventory.tick(snapshot.mode); if (closing) return;

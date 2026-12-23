@@ -8,6 +8,8 @@ import { ReadinessProof, validatePoolRelease, type PoolRelease, type ReadinessOp
 
 export interface PoolConfig {
   maxLive: number;
+  /** Separate owned-worker cap; unrelated account deletions cannot increase it. */
+  maxWorkers?: number;
   desiredReady: number;
   maxProvisionConcurrency?: number;
   maxReadinessConcurrency?: number;
@@ -43,8 +45,9 @@ export interface PoolRetirementResult {
 function config(input: PoolConfig, readiness: ReadinessOptions): ResolvedConfig {
   positiveInteger(input.maxLive, 1000);
   invariant(Number.isSafeInteger(input.desiredReady) && input.desiredReady >= 0 && input.desiredReady <= input.maxLive, 'POOL_CONFIG_INVALID', 'Ready reserve must fit the total CVM capacity.');
-  const resolved: ResolvedConfig = { maxLive: input.maxLive, desiredReady: input.desiredReady, maxProvisionConcurrency: input.maxProvisionConcurrency ?? 4, maxReadinessConcurrency: input.maxReadinessConcurrency ?? 4, maxDestroyConcurrency: input.maxDestroyConcurrency ?? 2, maxProvisionAttempts: input.maxProvisionAttempts ?? 5, maxReadinessAttempts: input.maxReadinessAttempts ?? 60, maxDestroyAttempts: input.maxDestroyAttempts ?? 5, retryBaseMs: input.retryBaseMs ?? 1000, retryMaxMs: input.retryMaxMs ?? 60_000, inventoryMaxAgeMs: input.inventoryMaxAgeMs ?? 30_000, readinessRefreshAheadMs: input.readinessRefreshAheadMs ?? 30_000, discoveryTimeoutMs: input.discoveryTimeoutMs ?? 10_000, operationRecoveryDelayMs: input.operationRecoveryDelayMs ?? 120_000 };
+  const resolved: ResolvedConfig = { maxLive: input.maxLive, maxWorkers: input.maxWorkers ?? input.maxLive, desiredReady: input.desiredReady, maxProvisionConcurrency: input.maxProvisionConcurrency ?? 4, maxReadinessConcurrency: input.maxReadinessConcurrency ?? 4, maxDestroyConcurrency: input.maxDestroyConcurrency ?? 2, maxProvisionAttempts: input.maxProvisionAttempts ?? 5, maxReadinessAttempts: input.maxReadinessAttempts ?? 60, maxDestroyAttempts: input.maxDestroyAttempts ?? 5, retryBaseMs: input.retryBaseMs ?? 1000, retryMaxMs: input.retryMaxMs ?? 60_000, inventoryMaxAgeMs: input.inventoryMaxAgeMs ?? 30_000, readinessRefreshAheadMs: input.readinessRefreshAheadMs ?? 30_000, discoveryTimeoutMs: input.discoveryTimeoutMs ?? 10_000, operationRecoveryDelayMs: input.operationRecoveryDelayMs ?? 120_000 };
   for (const [key, value] of Object.entries(resolved)) if (key !== 'desiredReady') positiveInteger(value, key.includes('Ms') ? 3_600_000 : 1000);
+  invariant(resolved.maxWorkers <= resolved.maxLive && resolved.desiredReady <= resolved.maxWorkers, 'POOL_CONFIG_INVALID', 'Ready reserve must fit the owned-worker cap.');
   invariant(resolved.retryMaxMs >= resolved.retryBaseMs && resolved.readinessRefreshAheadMs < (readiness.readyLifetimeMs ?? 120_000), 'POOL_CONFIG_INVALID', 'Invalid retry or readiness refresh interval.');
   return Object.freeze(resolved);
 }
@@ -243,6 +246,9 @@ export class WarmPoolController {
       // Remove eligibility before refreshing. A concurrent allocator wins via the revision CAS.
       for (const entry of snapshot.entries.filter(row => this.#owned(row) && row.state === 'ready')) {
         if (entry.everAssigned) await this.#failure(entry, 'readiness', 'WORKER_USED', events);
+        else if (entry.ready?.certificateExpiresAt !== undefined && entry.ready.certificateExpiresAt <= this.#clock.now() + 6 * 3_600_000) {
+          await this.#inventory.retireUnused(entry.id, entry.revision, this.#release.id);
+        }
         else if (!entry.ready || entry.ready.validUntil <= this.#clock.now() + this.#config.readinessRefreshAheadMs) await this.#inventory.update(entry.id, entry.revision, { state: 'booting', nextAttemptAt: this.#clock.now() });
       }
       snapshot = await this.#snapshot();
@@ -261,7 +267,7 @@ export class WarmPoolController {
       const remainingSlots = Math.max(0, provisionSlots - provision.length);
       for (let i = 0; i < remainingSlots; i++) {
         const id = randomUUID();
-        const intent = await this.#inventory.reserveWorker({ id, requestId: 'pool_' + id, releaseId: this.#release.id, now: this.#clock.now(), maxLive: this.#config.maxLive, desiredPipeline: this.#config.desiredReady, maxProvisioning: this.#config.maxProvisionConcurrency, maxInventoryAgeMs: this.#config.inventoryMaxAgeMs });
+        const intent = await this.#inventory.reserveWorker({ id, requestId: 'pool_' + id, releaseId: this.#release.id, now: this.#clock.now(), maxLive: this.#config.maxLive, maxWorkers: this.#config.maxWorkers, desiredPipeline: this.#config.desiredReady, maxProvisioning: this.#config.maxProvisionConcurrency, maxInventoryAgeMs: this.#config.inventoryMaxAgeMs });
         if (!intent) break;
         events.push({ entryId: id, operation: 'reserve', outcome: 'succeeded' });
         reserved.push(intent);
@@ -277,7 +283,7 @@ export class WarmPoolController {
       ready: live.filter(entry => this.#owned(entry) && !entry.everAssigned && entry.state === 'ready' && (entry.ready?.validUntil ?? 0) > this.#clock.now()).length,
       pending: live.filter(entry => inWorkerPipeline(entry, this.#release.id) && entry.state !== 'ready').length,
       quarantined: live.filter(entry => entry.state === 'quarantined').length,
-      capacity: !this.#fresh(snapshot) ? 'unknown' : live.length >= this.#config.maxLive ? 'exhausted' : 'available',
+      capacity: !this.#fresh(snapshot) ? 'unknown' : (live.length >= this.#config.maxLive || live.filter(entry => entry.role === 'worker').length >= this.#config.maxWorkers) ? 'exhausted' : 'available',
       events,
     };
   }

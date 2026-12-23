@@ -36,7 +36,8 @@ function httpsOrigin(value: unknown): string {
   return value;
 }
 function destination(raw: unknown): WorkerTemplate['connections']['authority'] {
-  fields(raw, ['origin', 'policy', 'verifierOrigin'], ['ca', 'evidenceTimeoutMs', 'identityLifetimeMs', 'requestTimeoutMs', 'maxResponseBytes']);
+  fields(raw, ['origin', 'policy', 'verifierOrigin'], ['ca', 'evidenceTimeoutMs', 'identityLifetimeMs', 'requestTimeoutMs', 'maxResponseBytes', 'renewControlIdentity']);
+  invariant(raw.renewControlIdentity === undefined || typeof raw.renewControlIdentity === 'boolean', 'BOOTSTRAP_CONFIG', 'Control renewal must be an explicit boolean.');
   const origin = httpsOrigin(raw.origin);
   invariant(typeof raw.verifierOrigin === 'string' && raw.verifierOrigin.length <= 2048, 'BOOTSTRAP_CONFIG', 'A bounded verifier origin is required.');
   const verifierOrigin = raw.verifierOrigin;
@@ -68,7 +69,7 @@ function destination(raw: unknown): WorkerTemplate['connections']['authority'] {
       createSecureContext({ ca });
     } catch { invariant(false, 'BOOTSTRAP_CONFIG', 'Explicit upstream CA roots are invalid.'); }
   }
-  return { origin, verifierOrigin, policy, ...(ca === undefined ? {} : { ca }), ...(raw.evidenceTimeoutMs === undefined ? {} : { evidenceTimeoutMs: raw.evidenceTimeoutMs as number }), ...(raw.identityLifetimeMs === undefined ? {} : { identityLifetimeMs: raw.identityLifetimeMs as number }), ...(raw.requestTimeoutMs === undefined ? {} : { requestTimeoutMs: raw.requestTimeoutMs as number }), ...(raw.maxResponseBytes === undefined ? {} : { maxResponseBytes: raw.maxResponseBytes as number }) };
+  return { origin, verifierOrigin, policy, ...(raw.renewControlIdentity === undefined ? {} : { renewControlIdentity: raw.renewControlIdentity as boolean }), ...(ca === undefined ? {} : { ca }), ...(raw.evidenceTimeoutMs === undefined ? {} : { evidenceTimeoutMs: raw.evidenceTimeoutMs as number }), ...(raw.identityLifetimeMs === undefined ? {} : { identityLifetimeMs: raw.identityLifetimeMs as number }), ...(raw.requestTimeoutMs === undefined ? {} : { requestTimeoutMs: raw.requestTimeoutMs as number }), ...(raw.maxResponseBytes === undefined ? {} : { maxResponseBytes: raw.maxResponseBytes as number }) };
 }
 const required = ['imageDigest', 'image', 'gatewayDomain', 'port', 'tlsRootSpkiSha256', 'dstackEndpoint', 'modelProfiles', 'connections'] as const;
 function validate(raw: unknown, hasWorkerId: boolean): WorkerBootstrapConfiguration | WorkerTemplate {

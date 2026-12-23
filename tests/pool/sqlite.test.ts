@@ -24,6 +24,49 @@ function fixture(t: TestContext) {
 function reservation(id: string, patch: Partial<ReserveWorkerInput> = {}): ReserveWorkerInput {
   return { id, requestId: 'request-' + id, releaseId: release.id, now: Date.now(), maxLive: 4, desiredPipeline: 3, maxProvisioning: 3, maxInventoryAgeMs: 30_000, ...patch };
 }
+
+test('owned-worker cap survives restart and unrelated account removals across releases', async t => {
+  const f = fixture(t);
+  f.store.pool.observeAccount(['unrelated'], true, Date.now());
+  const limits = { maxLive: 20, maxWorkers: 2, desiredPipeline: 2 };
+  const a = await f.store.pool.reserveWorker(reservation('cap-a', limits)); assert(a);
+  await f.store.pool.update(a.id, a.revision, { state: 'quarantined' });
+  const b = await f.store.pool.reserveWorker(reservation('cap-b', { ...limits, releaseId: 'new-release' })); assert(b);
+  f.reopen();
+  f.store.pool.observeAccount([], true, Date.now());
+  assert.equal(await f.store.pool.reserveWorker(reservation('cap-c', { ...limits, releaseId: 'third-release' })), undefined);
+  assert.equal((await f.store.pool.snapshot()).entries.filter(e => e.role === 'worker').length, 2);
+});
+
+test('active pool retirement requires verified expiry and loses an allocation race safely', async t => {
+  const f = fixture(t), worker = await workerFixture(); t.after(() => worker.close());
+  const booting = await reserveBooting(f.store);
+  const proof = await ReadinessProof.verify(worker.discovery, release, worker.readiness, AbortSignal.timeout(10000));
+  const ready = await f.store.pool.markReady(booting.id, booting.revision, proof); assert(ready);
+  assert.equal(await f.store.pool.retireUnused(ready.id, ready.revision, release.id), undefined);
+  const db = new DatabaseSync(f.path);
+  t.after(() => db.close());
+  const expiring = { ...ready, ready: { ...ready.ready!, certificateExpiresAt: Date.now() + 60_000 } };
+  db.prepare('UPDATE pool_entries SET record=? WHERE id=?').run(JSON.stringify(expiring), ready.id);
+  const lease = f.store.allocate(f.thread);
+  assert.equal(await f.store.pool.retireUnused(ready.id, ready.revision, release.id), undefined);
+  assert.equal(f.store.getThread(f.thread).workerId, lease.workerId);
+  assert.deepEqual(f.store.expiringWorkerCandidates(), [{ tenantId: f.thread.tenantId, threadId: f.thread.threadId }]);
+});
+
+test('unused worker nearing TLS expiry is retired without draining the active pool', async t => {
+  const f = fixture(t), worker = await workerFixture(); t.after(() => worker.close());
+  const booting = await reserveBooting(f.store);
+  const proof = await ReadinessProof.verify(worker.discovery, release, worker.readiness, AbortSignal.timeout(10000));
+  const ready = await f.store.pool.markReady(booting.id, booting.revision, proof); assert(ready);
+  const db = new DatabaseSync(f.path); t.after(() => db.close());
+  db.prepare('UPDATE pool_entries SET record=? WHERE id=?').run(JSON.stringify({ ...ready, ready: { ...ready.ready!, certificateExpiresAt: Date.now() + 60_000 } }), ready.id);
+  const retired = await f.store.pool.retireUnused(ready.id, ready.revision, release.id);
+  assert.equal(retired?.state, 'destroy_pending');
+  assert.equal(retired?.destroyAuthorization?.kind, 'never_assigned');
+  assert.equal((await f.store.pool.snapshot()).mode, 'active');
+  assert.throws(() => f.store.allocate(f.thread), { code: 'NO_READY_CAPACITY' });
+});
 async function reserveBooting(store: ControlStore, id = 'worker'): Promise<PoolEntry> {
   store.pool.observeAccount([], true, Date.now());
   const row = await store.pool.reserveWorker(reservation(id)); assert(row);
@@ -146,6 +189,58 @@ test('only the committed current checkpoint transaction authorizes pool destruct
   assert.equal(deleting.state, 'destroy_pending');
   assert.deepEqual(deleting.destroyAuthorization, { kind: 'checkpoint_committed', threadId: f.thread.threadId, checkpointId: checkpoint.id, generation: lease.generation });
   assert.equal(deleting.everAssigned, true);
+});
+
+// Generated for the certificate-expiry queue regression.
+// Value: protects=expiry stops the next turn while preserving accepted work across checkpointed replacement;
+// fails_when=an expiring worker consumes the queue or accepted work blocks safe suspension;
+// why_new=existing expiry tests cover retirement but not an active drain; seam=none;
+// no_claim=live TEE/cloud lifecycle (local TLS verifier fixtures and seeded expiry).
+test('expiry fences the next turn and preserves accepted work across checkpointed suspension and replacement', async t => {
+  const f = fixture(t), worker = await workerFixture(); t.after(() => worker.close());
+  const booting = await reserveBooting(f.store);
+  const proof = await ReadinessProof.verify(worker.discovery, release, worker.readiness, AbortSignal.timeout(10_000));
+  const ready = await f.store.pool.markReady(booting.id, booting.revision, proof); assert(ready);
+  const lease = f.store.allocate(f.thread);
+  const active = f.store.acceptMessage(f.thread, 'running-before-expiry', f.version.packageDigest, 'content-active');
+  const queued = f.store.acceptMessage(f.thread, 'queued-after-turn', f.version.packageDigest, 'content-queued');
+  assert.equal(f.store.nextMessage(lease)?.id, active.id);
+  const db = new DatabaseSync(f.path);
+  try {
+    const row = (await f.store.pool.snapshot()).entries.find(entry => entry.workerId === lease.workerId)!;
+    db.prepare('UPDATE pool_entries SET record=? WHERE id=?').run(JSON.stringify({ ...row, ready: { ...row.ready!, certificateExpiresAt: Date.now() + 6 * 3_600_000 } }), row.id);
+  } finally { db.close(); }
+  assert.throws(() => f.store.nextMessage(lease), { code: 'THREAD_BUSY' });
+  assert.throws(() => f.store.finishSuspend(lease, 'missing-checkpoint'), { code: 'SAVE_REQUIRED' });
+  f.store.finishTurn(lease, active.id, 'completed');
+  assert.throws(() => f.store.nextMessage(lease), { code: 'THREAD_BUSY' });
+  assert.throws(() => f.store.finishSuspend(lease, 'missing-checkpoint'), { code: 'SAVE_REQUIRED' });
+  assert.equal(f.store.workerStatus(lease.workerId), 'leased');
+  const checkpoint: CheckpointRef = { ...f.thread, ...f.version, id: 'expiry-checkpoint', digest: 'sha256:' + 'bc'.repeat(32), bytes: 42, createdAt: Date.now(), generation: lease.generation, interrupted: false };
+  f.store.beginCheckpoint(lease);
+  assert.throws(() => f.store.commitCheckpoint(lease, checkpoint), { code: 'BACKUP_RECEIPT_MISSING' });
+  assert.throws(() => f.store.finishSuspend(lease, checkpoint.id), { code: 'SAVE_REQUIRED' });
+  assert.equal(f.store.workerStatus(lease.workerId), 'leased');
+  f.store.putBackupReceipt(checkpoint, { tenantId: f.thread.tenantId, threadId: f.thread.threadId, snapshotId: 'cd'.repeat(32), sourcePath: '/private/checkpoint-test', format: 1 });
+  f.store.commitCheckpoint(lease, checkpoint);
+  assert.equal(f.store.nextMessage(lease), undefined, 'expiry fences an already-running drain at the committed turn boundary');
+  assert.equal(f.store.findAcceptedMessage(f.thread, 'queued-after-turn', f.version.packageDigest)?.status, 'accepted');
+  assert.equal(f.store.finishSuspend(lease, checkpoint.id), lease.workerId);
+  f.reopen();
+  assert.equal(f.store.getThread(f.thread).status, 'suspended');
+  assert.equal(f.store.findAcceptedMessage(f.thread, 'queued-after-turn', f.version.packageDigest)?.id, queued.id);
+  assert.throws(() => f.store.allocate(f.thread), { code: 'DESTRUCTION_PENDING' });
+  f.store.recordWorkerDestroyed(lease.workerId);
+  const replacement = await workerFixture({ health: { workerId: 'cvm-replacement' } }); t.after(() => replacement.close());
+  f.store.pool.observeAccount([], true, Date.now());
+  const intent = await f.store.pool.reserveWorker(reservation('replacement')); assert(intent);
+  const starting = await f.store.pool.update(intent.id, intent.revision, { state: 'booting', workerId: 'cvm-replacement' }); assert(starting);
+  const fresh = await ReadinessProof.verify({ ...replacement.discovery, workerId: 'cvm-replacement' }, release, replacement.readiness, AbortSignal.timeout(10_000));
+  assert(await f.store.pool.markReady(starting.id, starting.revision, fresh));
+  const next = f.store.allocate(f.thread);
+  assert.equal(next.workerId, 'cvm-replacement'); assert.equal(f.store.enrollmentCheckpoint(next)?.id, checkpoint.id);
+  assert.equal(f.store.nextMessage(next)?.id, queued.id);
+  assert.throws(() => f.store.assertLease(lease));
 });
 
 test('unused retirement requires drain, exact release and current revision and survives restart', async t => {

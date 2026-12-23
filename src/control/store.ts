@@ -307,6 +307,9 @@ export class ControlStore {
       const thread = this.assertLease(lease);
       invariant(thread.status === 'active' && thread.activeOperations === 0, 'THREAD_BUSY', 'Thread is not ready for a turn.');
       invariant(!this.one("SELECT id FROM messages WHERE thread=? AND status IN ('inflight','awaiting_checkpoint')", lease.threadId), 'THREAD_BUSY', 'A turn is already running.');
+      // Stop an already-running drain at the next committed turn boundary. The
+      // accepted queue stays durable for the replacement worker after suspension.
+      if (this.workerCertificateExpiring(lease.workerId)) return undefined;
       const row = this.one("SELECT * FROM messages WHERE thread=? AND status='accepted' ORDER BY created,rowid LIMIT 1", lease.threadId);
       if (!row) return undefined;
       this.db.prepare("UPDATE messages SET status='inflight' WHERE id=?").run(row.id!);
@@ -459,7 +462,8 @@ export class ControlStore {
       const thread = this.assertLease(lease);
       const saved = this.one('SELECT * FROM checkpoints WHERE id=? AND thread=? AND generation=? AND worker=?', checkpointId, lease.threadId, lease.generation, lease.workerId);
       invariant(saved && thread.checkpointId === checkpointId && thread.status === 'active' && thread.activeOperations === 0 && !thread.needsCheckpoint, 'SAVE_REQUIRED', 'A current committed checkpoint is required before suspension.');
-      invariant(!this.one("SELECT id FROM messages WHERE thread=? AND status IN ('accepted','inflight','awaiting_checkpoint')", lease.threadId), 'THREAD_BUSY', 'Pending work prevents suspension.');
+      const pendingStates = this.workerCertificateExpiring(lease.workerId) ? "('inflight','awaiting_checkpoint')" : "('accepted','inflight','awaiting_checkpoint')";
+      invariant(!this.one(`SELECT id FROM messages WHERE thread=? AND status IN ${pendingStates}`, lease.threadId), 'THREAD_BUSY', 'Pending work prevents suspension.');
       const checkpoint = this.latestCheckpoint(lease)!;
       this.db.prepare('INSERT INTO worker_suspensions(worker,lease,checkpoint) VALUES (?,?,?)').run(lease.workerId, JSON.stringify(lease), JSON.stringify(checkpoint));
       this.db.prepare("UPDATE threads SET status='suspended',worker=NULL WHERE id=?").run(lease.threadId);
@@ -473,6 +477,14 @@ export class ControlStore {
   idleCandidates(idleMs = 600_000): ThreadScope[] {
     positiveInteger(idleMs);
     return this.db.prepare("SELECT tenant,id FROM threads t WHERE status='active' AND active_operations=0 AND last_activity<=? AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.thread=t.id AND m.status IN ('accepted','inflight','awaiting_checkpoint'))").all(this.clock.now() - idleMs).map(row => ({ tenantId: String(row.tenant), threadId: String(row.id) }));
+  }
+  /** Proactive checkpointed suspension; expiry never authorizes destroying unsaved work. */
+  private workerCertificateExpiring(workerId: string): boolean {
+    return Boolean(this.one("SELECT id FROM pool_entries WHERE worker_id=? AND json_type(record,'$.ready.certificateExpiresAt') IN ('integer','real') AND json_extract(record,'$.ready.certificateExpiresAt')<=?", workerId, this.clock.now() + 6 * 3_600_000));
+  }
+  expiringWorkerCandidates(): ThreadScope[] {
+    return this.db.prepare("SELECT t.tenant,t.id FROM threads t JOIN pool_entries p ON p.worker_id=t.worker WHERE t.status='active' AND json_type(p.record,'$.ready.certificateExpiresAt') IN ('integer','real') AND json_extract(p.record,'$.ready.certificateExpiresAt')<=?")
+      .all(this.clock.now() + 6 * 3_600_000).map(row => ({ tenantId: String(row.tenant), threadId: String(row.id) }));
   }
   expireLeases(): void { this.tx(() => this.expireInside()); }
   private expireInside(): void {

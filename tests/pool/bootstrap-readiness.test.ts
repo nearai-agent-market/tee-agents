@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { X509Certificate } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -42,6 +43,11 @@ test('pool refresh cannot discard or replace prior bootstrap expectations', asyn
   assert.equal(inventory.get('bootstrapped')?.state, 'quarantined'); assert.equal(inventory.get('bootstrapped')?.lastErrorCode, 'HEALTH_BOOTSTRAP_MISMATCH');
 });
 
+// Generated extension by gstack ship coverage audit.
+// Value: protects=verified peer expiry survives readiness admission and SQLite restart;
+// fails_when=readiness drops or substitutes certificateExpiresAt;
+// why_new=retirement tests seed expiry directly instead of checking its verified origin; seam=none;
+// no_claim=live TEE verification (generated local TLS certificate and fixture verifier).
 test('SQLite readiness refresh keeps the exact bootstrap binding across control restart', async t => {
   const root = mkdtempSync(join(tmpdir(), 'bound-readiness-'));
   const options = { path: join(root, 'control.db'), authorityDirectory: join(root, 'authority'), mode: 'phala' as const };
@@ -55,6 +61,9 @@ test('SQLite readiness refresh keeps the exact bootstrap binding across control 
   const ready = await store.pool.markReady(booting.id, booting.revision, proof); assert(ready);
   store.close(); store = new ControlStore(options);
   assert.equal((await store.pool.snapshot()).entries[0]?.ready?.environmentDigest, binding.environmentDigest);
+  const expectedExpiry = Date.parse(new X509Certificate(worker.readiness.ca).validTo);
+  assert.equal(proof.toRecord().certificateExpiresAt, expectedExpiry);
+  assert.equal((await store.pool.snapshot()).entries[0]?.ready?.certificateExpiresAt, expectedExpiry);
   const refreshing = await store.pool.update(ready.id, ready.revision, { state: 'booting' }); assert(refreshing);
   health.environmentDigest = 'b'.repeat(64);
   const changedProof = await ReadinessProof.verify({ ...worker.discovery, ...binding, environmentDigest: 'b'.repeat(64) }, release, worker.readiness, AbortSignal.timeout(10000));

@@ -1,6 +1,7 @@
 import { X509Certificate } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { TLSSocket } from 'node:tls';
 import { DstackClient } from '@phala/dstack-sdk';
 import { channelReportData, hex } from './attestation.ts';
 
@@ -68,8 +69,13 @@ export function createEvidenceHandler(options: {
     if (!release) return true;
     try {
       if (request.aborted || response.destroyed) return true;
-      // Reload the public certificate on each challenge so certificate rotation fails closed.
-      const cert = new X509Certificate(await readFile(options.certificatePath));
+      // Bind the certificate actually negotiated on this connection, including
+      // keep-alive connections established before a control certificate rotation.
+      // Plain HTTP is retained only for isolated handler fixtures.
+      const cert = request.socket instanceof TLSSocket
+        ? request.socket.getX509Certificate()
+        : new X509Certificate(await readFile(options.certificatePath));
+      if (!cert) throw new Error('TLS certificate unavailable');
       const spki = cert.publicKey.export({ format: 'der', type: 'spki' });
       const result = await attester.attest(channelReportData(nonce, spki));
       if (!response.destroyed) response.writeHead(200).end(JSON.stringify({ attestation: Buffer.from(result.attestation).toString('hex') }));

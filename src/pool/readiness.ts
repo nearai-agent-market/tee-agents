@@ -29,6 +29,7 @@ export interface ReadyEvidenceRecord {
   stateFormat: 1;
   checkedAt: number;
   validUntil: number;
+  certificateExpiresAt?: number;
   bootstrapId?: string;
   environmentDigest?: string;
 }
@@ -84,7 +85,7 @@ export class ReadinessProof {
       signal.throwIfAborted();
       const checkedAt = Date.now();
       invariant(destination.validUntil > checkedAt, 'READINESS_EXPIRED', 'Readiness proof expired during the health check.', 503);
-      return new ReadinessProof(proofToken, { id: randomUUID(), workerId: discovery.workerId, releaseId: release.id, origin: destination.origin, identity: destination.identity, spkiSha256: destination.spkiSha256, runtimeVersion: release.runtimeVersion, imageDigest: release.imageDigest, stateFormat: 1, checkedAt, validUntil: destination.validUntil, ...(discovery.bootstrapId === undefined ? {} : { bootstrapId: discovery.bootstrapId, environmentDigest: discovery.environmentDigest! }) });
+      return new ReadinessProof(proofToken, { id: randomUUID(), workerId: discovery.workerId, releaseId: release.id, origin: destination.origin, identity: destination.identity, spkiSha256: destination.spkiSha256, certificateExpiresAt: destination.certificateExpiresAt, runtimeVersion: release.runtimeVersion, imageDigest: release.imageDigest, stateFormat: 1, checkedAt, validUntil: destination.validUntil, ...(discovery.bootstrapId === undefined ? {} : { bootstrapId: discovery.bootstrapId, environmentDigest: discovery.environmentDigest! }) });
     } finally { destination.close(); }
   }
 }
