@@ -12,6 +12,12 @@ import type { AddressInfo } from 'node:net';
 import type { Lease } from '../../src/core/contracts.ts';
 import { invariant } from '../../src/core/errors.ts';
 import { channelReportData, type AttestationPolicy } from '../../src/providers/attestation.ts';
+import { ApiError, InferenceClient, VerificationError } from '@nearai/inference-sdk/node';
+import { ControlStore } from '../../src/control/store.ts';
+import { VerifiedChatGateway } from '../../src/inference/gateway.ts';
+import { createInferenceHandler } from '../../src/inference/http.ts';
+import { createNearClientFactory } from '../../src/inference/near-client.ts';
+import { chat, guard, policy as inferencePolicy } from '../inference/fixtures.ts';
 import { createGuestRelay, type GuestRelayOptions } from '../../src/services/relay.ts';
 
 // Real local HTTP -> verified TLS transport, with a synthetic verifier verdict only.
@@ -38,12 +44,17 @@ function deferred<T = void>() {
 async function fixture(t: TestContext, options: {
   invalidEvidence?: boolean; dropMarket?: boolean; maxRequestBytes?: number; maxResponseBytes?: number; maxConcurrent?: number; timeoutMs?: number;
   beforeReply?: () => Promise<void>; beforeEvidence?: () => Promise<void>; reply?: string; capability?: () => Promise<string>;
-  status?: number; diagnostics?: GuestRelayOptions['diagnostics'];
+  status?: number; diagnostics?: GuestRelayOptions['diagnostics']; assignedLease?: Lease; inferenceHandler?: ReturnType<typeof createInferenceHandler>;
 } = {}) {
+  const activeLease = options.assignedLease ?? lease;
   const spki = new X509Certificate(cert).publicKey.export({ type: 'spki', format: 'der' });
   const requests: { path: string; headers: http.IncomingHttpHeaders; body: string }[] = [], events: string[] = [];
   const reached = deferred(), evidenceReached = deferred(), capabilityReached = deferred(); let alive = true; const controller = new AbortController();
   const target = https.createServer({ cert, key }, async (request, response) => {
+    if (request.url === '/v1/chat/completions' && options.inferenceHandler) {
+      requests.push({ path: request.url, headers: request.headers, body: '' }); events.push('protected'); reached.resolve();
+      await options.inferenceHandler(request, response); return;
+    }
     let body = ''; for await (const chunk of request) body += String(chunk);
     requests.push({ path: request.url!, headers: request.headers, body });
     const url = new URL(request.url!, 'https://synthetic.invalid');
@@ -64,9 +75,9 @@ async function fixture(t: TestContext, options: {
   });
   const origin = await listen(target), verifierOrigin = await listen(verifier);
   let issued = 0;
-  const relay = createGuestRelay({ connection: { origin, verifierOrigin, policy, ca: cert }, lease, capabilities,
+  const relay = createGuestRelay({ connection: { origin, verifierOrigin, policy, ca: cert }, lease: activeLease, capabilities,
     guard: { signal: controller.signal, assertActive: async () => { invariant(alive, 'STALE_LEASE', 'Lease is no longer active.'); } },
-    gatewayCapability: async (actual, purpose) => { assert.deepEqual(actual, lease); issued++; events.push(`capability:${purpose}`); capabilityReached.resolve(); return options.capability ? options.capability() : `synthetic-upstream-capability-${issued}`; },
+    gatewayCapability: async (actual, purpose) => { assert.deepEqual(actual, activeLease); issued++; events.push(`capability:${purpose}`); capabilityReached.resolve(); return options.capability ? options.capability() : `synthetic-upstream-capability-${issued}`; },
     ...(options.maxRequestBytes === undefined ? {} : { maxRequestBytes: options.maxRequestBytes }), ...(options.maxResponseBytes === undefined ? {} : { maxResponseBytes: options.maxResponseBytes }),
     ...(options.maxConcurrent === undefined ? {} : { maxConcurrent: options.maxConcurrent }), ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
     ...(options.diagnostics === undefined ? {} : { diagnostics: options.diagnostics }),
@@ -218,4 +229,44 @@ test('a stalled diagnostic callback is bounded independently of a longer relay d
   const response = await Promise.race([running, sleep(3000).then(() => undefined)]);
   assert(response); assert.equal(records, 1); assert.equal(signal?.aborted, true);
   assert.equal(response.status, 502); assert.equal(JSON.parse(response.body).error.code, 'INFERENCE_UPSTREAM');
+});
+
+
+test('official SDK fetch failure crosses actual HTTP/TLS relay into exact scoped durable diagnostic without private details', async t => {
+  const privateDetail = 'SYNTHETIC_SECRET_REPOSITORY_URL_BODY'; let calls = 0;
+  t.mock.method(InferenceClient.prototype as unknown as { startVerification(model: string): Promise<never> }, 'startVerification', async () => {
+    calls++;
+    throw new VerificationError({ code: 'provenance.image_request_failed', details: { imageRepository: privateDetail, digest: privateDetail }, retryable: true },
+      { cause: new ApiError({ code: 'api.http_status', details: { resource: 'image_provenance', status: 429 }, retryable: true }) });
+  });
+  const nativeFetch = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    assert.equal(url.hostname, '127.0.0.1'); assert.equal(url.protocol, 'http:');
+    return nativeFetch(input, init); // Synthetic local attestation verifier only.
+  });
+  const directory = await mkdtemp(join(tmpdir(), 'tee-relay-sdk-'));
+  const store = new ControlStore({ path: join(directory, 'control.db'), authorityDirectory: join(directory, 'authority'), mode: 'local' });
+  const version = { packageDigest: 'sha256:' + 'a'.repeat(64), imageDigest: 'sha256:' + 'b'.repeat(64), runtimeVersion: '2.6.7', stateFormat: 1 as const };
+  const scope = store.createThread('tenant', store.createDeployment('tenant', version, 'package'));
+  store.registerReadyWorker({ workerId: 'worker', endpoint: 'http://127.0.0.1:1234', evidenceRef: 'synthetic', validUntil: Date.now() + 60_000, mode: 'local' });
+  const assignedLease = store.allocate(scope), message = store.acceptMessage(scope, 'synthetic-request', version.packageDigest, 'synthetic-content');
+  store.nextMessage(assignedLease);
+  let records = 0, evidence = 0;
+  const gateway = new VerifiedChatGateway(inferencePolicy(), { clientFactory: createNearClientFactory(inferencePolicy(), 'synthetic-account-key'), recordEvidence: async () => { evidence++; } });
+  const handler = createInferenceHandler(gateway, async () => guard());
+  const f = await fixture(t, { assignedLease, inferenceHandler: handler, diagnostics: {
+    captureMessageId: () => message.id,
+    record: async (id, value, signal) => { signal.throwIfAborted(); store.recordGatewayFailure(assignedLease, id, value); records++; },
+  } });
+  t.after(async () => { gateway.close(); store.close(); await rm(directory, { recursive: true, force: true }); });
+  const result = await f.send('/v1/chat/completions', { body: JSON.stringify(chat()) });
+  assert.equal(result.status, 502);
+  assert.deepEqual(JSON.parse(result.body), { error: { code: 'INFERENCE_SDK_PROVENANCE_IMAGE_REQUEST_FAILED', message: 'The inference SDK request failed.' } });
+  assert.equal(calls, 1); assert.equal(records, 1); assert.equal(evidence, 0);
+  assert.equal(f.requests.filter(row => row.path === '/v1/chat/completions').length, 1);
+  const diagnostic = store.messageRequest(scope, 'synthetic-request')!.gatewayFailure;
+  assert.deepEqual(diagnostic, { stage: 'upstream', code: 'INFERENCE_SDK_PROVENANCE_IMAGE_REQUEST_FAILED', status: 502, generation: assignedLease.generation, recordedAt: diagnostic!.recordedAt });
+  assert.equal(store.messages(scope)[0]!.status, 'inflight');
+  assert.doesNotMatch(JSON.stringify({ result, diagnostic }), /SYNTHETIC_SECRET|synthetic-account-key|retryable|imageRepository|cause/);
 });

@@ -10,9 +10,37 @@ checkpoint queue and separate finite gateway/turn failure records. All 840 tests
 passed with zero skips, along with type checking, build and publication scanning.
 The assembled local TLS/OpenCode/restic test also passed two parallel threads
 and fresh-worker continuation with one backup slot. Cloud provisioning,
-attestation and inference in that integration remain synthetic. These changes
-are not yet in the cloud images and cannot explain the earlier failures
-retrospectively.
+attestation and inference in that integration remain synthetic. Exact-commit
+images were subsequently deployed in the fresh test described next; the new
+diagnostics cannot explain earlier failures retrospectively.
+
+At 01:21 UTC, the `2e5f817` controller passed independent native TLS, full vendor
+attestation and sealed-configuration checks. At 01:29 UTC, two distinct verified
+workers accepted overlapping turns. Both recorded `upstream/INFERENCE_UPSTREAM`
+with HTTP 502 approximately 6.5 seconds after admission. Both later recorded
+`wait/OPERATION_TIMEOUT` after approximately 121 seconds. The generic upstream
+code does not identify the underlying NEAR SDK failure.
+
+Both checkpoint transfers subsequently recorded `capture/TRANSFER_UNCERTAIN`;
+neither had an acknowledged committed checkpoint. No fresh-worker recovery or
+turn replay was attempted. The four owned dependencies were confirmed stopped
+at 01:35 UTC with their 80 GB of disks preserved, and the exact cleanup timers
+were suspended. The unused spare was independently confirmed absent. Across
+these failed tests, fourteen stopped CVMs retain 280 GB of disks. No owned test
+compute remains running; retained storage can still incur charges. This is a
+failed functional run, not successful concurrency, recovery or 50-session
+acceptance. The earlier backup-capacity rejection was not recorded in this run.
+
+The subsequent local diagnostic and checkpoint-channel changes passed 879 tests
+with zero skips, type checking and build. The assembled local test again passed
+two concurrent OpenCode threads and fresh-worker continuation with preserved
+conversation and files. Its attestation, inference and provider remain
+synthetic. Finite SDK failure codes and operator-only receipt counts are ready
+for a future deployment; neither recovers diagnostics that the old images did
+not record. The checkpoint refresh fix preserves existing deadlines and does
+not prove why the live transfers timed out.
+
+### Earlier 00:38 UTC test
 
 Fresh control and worker images built from `7866f54` passed verified controller
 startup at 00:30 UTC. Two workers subsequently passed attestation, exact sealed
@@ -42,10 +70,10 @@ retention is not recovery proof, and the parent cleanup remains incomplete.
 Separately, commit `d5d4342` adds an operator-only reader for a completed scoped
 Market message acknowledgment. Its active lease, assignment, generation and
 final output fences passed 809 tests with zero skips, type checking, build and
-publication scanning. It is not in the live test images and does not establish
-an independently observed Market outcome. A separate read-only MCP observer has
-21 synthetic tests; its live lifecycle and exact-expectation assembly remain
-unwired.
+publication scanning. It is included in the later `2e5f817` images but the
+standalone test did not exercise Market assignments or establish an independent
+Market outcome. A separate read-only MCP observer and outcome-assembly bridge
+have 32 passing synthetic tests; the live Market parent remains unwired.
 
 ## Earlier functional result and retained resources
 
@@ -100,7 +128,8 @@ missing local test artifacts, and the parent has not been marked cleaned.
 Later local changes in `5e2b6c2` and `9c6a4bd` preserve unresolved Market effects
 before deletion and expose bounded, assignment-scoped effect status to the
 trusted operator. All 768 tests passed with zero skips, along with type checking,
-build and publication scanning. These changes are not in the deployed images.
+build and publication scanning. These local checks do not establish live Market
+execution.
 
 ## Subsequent local image diagnosis: 2026-12-23
 

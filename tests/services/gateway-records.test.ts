@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { GatewayRecords } from '../../src/services/gateway-records.ts';
 import { PlatformError } from '../../src/core/errors.ts';
+import type { InferenceEvidence } from '../../src/inference/types.ts';
 
 const scope = { tenantId: 'tenant', threadId: 'thread', assignmentId: 'assignment' };
 async function fixture(t: test.TestContext, limits = { maxRecordBytes: 4096, maxThreadBytes: 16384 }) {
@@ -85,4 +86,73 @@ test('record integrity, private files and metadata-only inference scope are enfo
   f.records.close();
   await symlink(f.path, join(f.root, 'linked.db'));
   assert.throws(() => new GatewayRecords({ path: join(f.root, 'linked.db'), maxRecordBytes: 1024, maxThreadBytes: 4096, assertScope() {}, assertDeleted() {} }), (error: unknown) => error instanceof PlatformError && error.code === 'GATEWAY_PATH');
+});
+
+const inferenceScope = { tenantId: 'tenant', threadId: 'thread' };
+const inferenceEvidence: InferenceEvidence = { completionId: 'private-completion-id', model: 'provider/private-model', policyVersion: 'private-policy', signatureKind: 'provider_tee', completionTokens: 7, totalTokens: 19, outputBytes: 123 };
+function inferenceRows(path: string, values: unknown[], change: { assignment?: string; id?: string; digest?: string } = {}) {
+  const db = new DatabaseSync(path);
+  try {
+    db.exec("BEGIN; DELETE FROM records WHERE kind='inference';");
+    const insert = db.prepare('INSERT INTO records VALUES (?,?,?,?,?,?,?)');
+    for (const [index, value] of values.entries()) {
+      const body = JSON.stringify(value), id = 'completion-' + createHash('sha256').update(String((value as Partial<InferenceEvidence> | null)?.completionId ?? index)).digest('hex');
+      insert.run(inferenceScope.tenantId, inferenceScope.threadId, change.assignment ?? '', 'inference', change.id ?? id, body, change.digest ?? createHash('sha256').update(body).digest('hex'));
+    }
+    db.exec('COMMIT');
+  } finally { db.close(); }
+}
+
+test('inference summaries are durable exact-thread aggregates without stored identifiers or metadata', async t => {
+  const f = await fixture(t);
+  await f.records.recordEvidence(inferenceScope, inferenceEvidence);
+  await f.records.recordEvidence(inferenceScope, { ...inferenceEvidence, completionId: 'another-private-id', completionTokens: 2, totalTokens: 5 });
+  await f.records.recordEvidence({ ...inferenceScope, threadId: 'other' }, { ...inferenceEvidence, completionTokens: 99, totalTokens: 100 });
+  await f.records.putResult(scope, 'unrelated-record', { completionTokens: 999 });
+  f.reopen();
+  const summary = await f.records.summarizeInferenceEvidence(inferenceScope);
+  assert.deepEqual({ ...summary, observedAt: 0 }, { observedAt: 0, verifiedReceipts: 2, completionTokens: 9, totalTokens: 24 });
+  assert(Number.isSafeInteger(summary.observedAt));
+  for (const value of ['completionId', 'model', 'policy', 'outputBytes', 'private', 'release']) assert(!JSON.stringify(summary).includes(value));
+  assert.equal((await f.records.summarizeInferenceEvidence({ ...inferenceScope, tenantId: 'other' })).verifiedReceipts, 0);
+  assert.equal((await f.records.summarizeInferenceEvidence({ ...inferenceScope, threadId: 'missing' })).totalTokens, 0);
+  f.terminal.add('tenant/thread'); await assert.rejects(f.records.summarizeInferenceEvidence(inferenceScope), /thread revoked/);
+  f.terminal.clear(); f.authorizeDeletion(); await f.records.removeThread(inferenceScope); f.reopen();
+  await assert.rejects(f.records.summarizeInferenceEvidence(inferenceScope), { code: 'THREAD_DELETED' });
+});
+
+test('inference summaries reject legacy, corrupt, mispartitioned and malformed evidence without partial totals', async t => {
+  const f = await fixture(t);
+  const invalid = [null, {}, { signatureKind: 'provider_tee' }, { ...inferenceEvidence, extra: 'private-prompt' },
+    { ...inferenceEvidence, signatureKind: 'unverified' }, { ...inferenceEvidence, completionId: '' },
+    { ...inferenceEvidence, model: 'not-a-model' }, { ...inferenceEvidence, policyVersion: 'arbitrary private text' },
+    { ...inferenceEvidence, completionTokens: -1 }, { ...inferenceEvidence, totalTokens: 1 },
+    { ...inferenceEvidence, totalTokens: 1.5 }, { ...inferenceEvidence, outputBytes: Number.MAX_SAFE_INTEGER + 1 }];
+  for (const value of invalid) {
+    inferenceRows(f.path, [value]);
+    await assert.rejects(f.records.summarizeInferenceEvidence(inferenceScope), { code: 'INFERENCE_EVIDENCE_INVALID' });
+  }
+  for (const change of [{ digest: '0'.repeat(64) }, { id: 'completion-' + '0'.repeat(64) }, { assignment: 'assignment' }]) {
+    inferenceRows(f.path, [inferenceEvidence], change);
+    await assert.rejects(f.records.summarizeInferenceEvidence(inferenceScope), { code: 'INFERENCE_EVIDENCE_INVALID' });
+  }
+  inferenceRows(f.path, [inferenceEvidence]);
+  const db = new DatabaseSync(f.path);
+  try { const body = '{broken'; db.prepare("UPDATE records SET body=?,digest=? WHERE kind='inference'").run(body, createHash('sha256').update(body).digest('hex')); }
+  finally { db.close(); }
+  await assert.rejects(f.records.summarizeInferenceEvidence(inferenceScope), { code: 'INFERENCE_EVIDENCE_INVALID' });
+});
+
+test('inference enumeration rejects count, aggregate byte, single-record and integer-sum overflow', async t => {
+  const f = await fixture(t, { maxRecordBytes: 16384, maxThreadBytes: 4 * 1024 * 1024 });
+  const rows = Array.from({ length: 1000 }, (_, index) => ({ ...inferenceEvidence, completionId: `completion-${index}` }));
+  inferenceRows(f.path, rows); assert.equal((await f.records.summarizeInferenceEvidence(inferenceScope)).verifiedReceipts, 1000);
+  inferenceRows(f.path, [...rows, { ...inferenceEvidence, completionId: 'overflow' }]);
+  await assert.rejects(f.records.summarizeInferenceEvidence(inferenceScope), { code: 'INFERENCE_EVIDENCE_INCOMPLETE' });
+  inferenceRows(f.path, rows.slice(0, 400).map(value => ({ ...value, model: 'provider/' + 'a'.repeat(3000) })));
+  await assert.rejects(f.records.summarizeInferenceEvidence(inferenceScope), { code: 'INFERENCE_EVIDENCE_INCOMPLETE' });
+  inferenceRows(f.path, [{ ...inferenceEvidence, model: 'provider/' + 'a'.repeat(5000) }]);
+  await assert.rejects(f.records.summarizeInferenceEvidence(inferenceScope), { code: 'INFERENCE_EVIDENCE_INVALID' });
+  inferenceRows(f.path, [{ ...inferenceEvidence, totalTokens: Number.MAX_SAFE_INTEGER }, { ...inferenceEvidence, completionId: 'overflow' }]);
+  await assert.rejects(f.records.summarizeInferenceEvidence(inferenceScope), { code: 'INFERENCE_EVIDENCE_INCOMPLETE' });
 });

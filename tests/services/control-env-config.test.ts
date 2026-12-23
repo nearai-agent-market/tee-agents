@@ -5,6 +5,29 @@ import { CONTROL_BOOTSTRAP_MAX_BYTES, CONTROL_STATE_PATH, CONTROL_BACKUP_MOUNT, 
 import { controlEnvironment, sealedControl, sealedControlS3 } from './control-env-fixture.ts';
 import { validateControlConfiguration } from '../../src/services/control-config.ts';
 
+test('legacy control normalization and materialization do not add a whole-turn default', () => {
+  const value = validateSealedControlConfiguration(sealedControl());
+  assert.equal(Object.hasOwn(value.documents.workerTemplate, 'turnTimeoutMs'), false);
+  const normalized = JSON.stringify(value).replaceAll(value.documents.release.keyProviderId, 'FIXTURE-ROOT-SPKI').replaceAll(value.tlsRootSpkiSha256, 'FIXTURE-ROOT-SHA256');
+  assert.equal(createHash('sha256').update(normalized).digest('hex'), '2c6000604aea07f6dc957898e06a2706d12e26aa238e83b0e74a92f67a7efa7a');
+  const config = controlConfiguration(value, `${CONTROL_STATE_PATH}/private/legacy`, { certificatePath: `${CONTROL_STATE_PATH}/tls/cert.pem`, keyPath: `${CONTROL_STATE_PATH}/tls/key.pem` });
+  assert.equal(createHash('sha256').update(JSON.stringify(config)).digest('hex'), 'b83b28ed01e50a16e42333ad84aee85c4864749f9007439ef7972a721886ae87');
+  // Existing deployments without an explicit turn setting keep their prior admission behavior.
+  const legacy = sealedControl(); legacy.settings.requestTimeoutMs = 120000;
+  assert.doesNotThrow(() => validateSealedControlConfiguration(legacy));
+});
+
+test('explicit whole-turn budget reserves parent RPC time for settlement and checkpointing', () => {
+  for (const [turnTimeoutMs, requestTimeoutMs] of [[1000, 121000], [120000, 240000], [180000, 300000]]) {
+    const value = sealedControl(); value.documents.workerTemplate.turnTimeoutMs = turnTimeoutMs!; value.settings.requestTimeoutMs = requestTimeoutMs!;
+    assert.equal(validateSealedControlConfiguration(value).documents.workerTemplate.turnTimeoutMs, turnTimeoutMs);
+  }
+  for (const [turnTimeoutMs, requestTimeoutMs] of [[1000, 120999], [120000, 239999], [180000, 299999], [180000, 300001]]) {
+    const value = sealedControl(); value.documents.workerTemplate.turnTimeoutMs = turnTimeoutMs!; value.settings.requestTimeoutMs = requestTimeoutMs!;
+    assert.throws(() => validateSealedControlConfiguration(value), { code: 'TURN_RPC_BUDGET' });
+  }
+});
+
 test('sealed control configuration validates existing contracts and fixes all trusted file and mount paths', () => {
   const raw = sealedControl(), value = validateSealedControlConfiguration(raw);
   raw.credentials.nearApiKey = 'changed-local-fixture'; raw.settings.pool.maxLive = 999;

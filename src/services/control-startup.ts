@@ -29,6 +29,7 @@ import { readPrivateFile, readPrivateJson } from './config-file.ts';
 import { AssignmentPolicy } from './gateway-policy.ts';
 import { GatewayRecords } from './gateway-records.ts';
 import { validateWorkerTemplate } from './worker-config.ts';
+import { assertWorkerTurnRpcBudget } from '../worker/turn-budget.ts';
 import { admitGatewayCapability, assertGatewayLeaseActive } from './gateway-authorization.ts';
 import { validateControlBootstrapReceipt, type ControlBootstrapReceipt } from './control-health.ts';
 import { createControlWorkerDiscovery } from './control-discovery.ts';
@@ -69,6 +70,7 @@ export async function startControl(configPath: string, receipt?: ControlBootstra
     ? new S3BackupRepository({ ...config.backup, environment: backupEnvironment! })
     : new DirectoryBackupRepository(config.backup.root);
   const workerTemplate = validateWorkerTemplate(workerTemplateFile);
+  assertWorkerTurnRpcBudget(workerTemplate.turnTimeoutMs, config.requestTimeoutMs);
   const release = validatePoolRelease(releaseFile as unknown as PoolRelease);
   invariant(Object.hasOwn(object(inferencePolicyFile.limits), 'maxConcurrentRequests'), 'INFERENCE_POLICY', 'Control startup requires explicit inference concurrency.');
   const inferencePolicy = validatePolicy(inferencePolicyFile);
@@ -181,7 +183,7 @@ export async function startControl(configPath: string, receipt?: ControlBootstra
     service = progress.construct(() => createControlBootstrap({ store, auth, content: new ThreadContentStore(config.paths.content, config.limits.contentBytes), registry: new PackageRegistry(config.paths.packages, release.imageDigest), files: new FileCheckpointStore(config.paths.checkpoints, { limits: config.limits.checkpoint }), backups, stagingDirectory: config.paths.transferStaging,
       ...(bootstrapReceipt === undefined ? {} : { bootstrapReceipt }),
       ...(operatorAuth === undefined ? {} : { operator: { auth: operatorAuth, journal: provisionJournal, template: phalaTemplate as unknown as PhalaTemplate,
-        assignments: createOperatorAssignmentHandler({ auth: operatorAuth, store, policy: assignments }), messageReceipts: durable } }),
+        assignments: createOperatorAssignmentHandler({ auth: operatorAuth, store, policy: assignments }), messageReceipts: durable, inferenceEvidence: durable } }),
       provider, pool: initializedPool, refreshInventory: async () => { const result = await inventory.observe(lifetime.signal); invariant(result.complete, 'POOL_INVENTORY_UNKNOWN', 'Complete account inventory is required before provisioning.'); },
       release, readiness, identity: { cert: certificate, key }, certificatePath: config.certificatePath, dstackEndpoint: config.dstackEndpoint, modelProfiles: new Set(Object.keys(profiles)), inference: inferenceHandler, market: market.handler,
       removeGatewayState: scope => durable.removeThread(scope), onError, schedulerIntervalMs: config.schedulerIntervalMs, idleTimeoutMs: config.idleTimeoutMs, requestTimeoutMs: config.requestTimeoutMs,

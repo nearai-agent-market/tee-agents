@@ -17,6 +17,7 @@ import { FileCheckpointStore, type CheckpointLimits, type CheckpointStore } from
 import { RemoteCheckpointStore, type RemoteCheckpointOptions } from '../storage/transfer.ts';
 import { WorkerAuthorityClient, type WorkerAuthorityClientOptions } from '../worker/authority-client.ts';
 import { GuestWorkerFactory, type GuestWorkerFactoryOptions } from '../worker/guest.ts';
+import { workerTurnTimeout } from '../worker/turn-budget.ts';
 import { sameRpcLease, validateRpcLease, WorkerRpcService, type WorkerEnrollment, type WorkerRpcAction } from '../worker/rpc.ts';
 import type { WorkerContext } from '../worker/coordinator.ts';
 import type { WorkerLifecycle } from '../worker/supervisor.ts';
@@ -44,6 +45,8 @@ export interface WorkerBootstrapOptions {
   relay: { host: string; port: number; origin: string };
   modelProfiles: Readonly<Record<string, { model: string; contextTokens: number; outputTokens: number }>>;
   checkpointLimits?: Partial<CheckpointLimits>;
+  /** Trusted whole-turn wait; independent of the listener's HTTP body timeout below. */
+  turnTimeoutMs?: number;
   requestTimeoutMs?: number;
 }
 export interface BootstrapAuthority {
@@ -99,6 +102,7 @@ async function startRelay(options: GuestRelayOptions, address: WorkerBootstrapOp
 /** Runnable trusted guest composition. It creates a TLS listener; the caller owns listen()/signals. */
 export async function createWorkerBootstrap(options: WorkerBootstrapOptions, dependencies: WorkerBootstrapDependencies = {}): Promise<WorkerBootstrap> {
   identifier(options.workerId); digest(options.imageDigest); distinctPaths(options.paths);
+  const turnTimeoutMs = workerTurnTimeout(options.turnTimeoutMs);
   invariant((options.bootstrapId === undefined) === (options.environmentDigest === undefined), 'BOOTSTRAP_CONFIG', 'Bootstrap receipt and environment digest must be supplied together.');
   if (options.bootstrapId !== undefined) { identifier(options.bootstrapId); invariant(/^[a-f0-9]{64}$/.test(options.environmentDigest!), 'BOOTSTRAP_CONFIG', 'Bootstrap environment digest is invalid.'); }
   invariant(options.dstackEndpoint.startsWith('/') && !/[\x00-\x1f]/.test(options.dstackEndpoint), 'DSTACK_SOCKET_REQUIRED', 'Bootstrap requires its local dstack socket.');
@@ -152,6 +156,7 @@ export async function createWorkerBootstrap(options: WorkerBootstrapOptions, dep
   const factory = (dependencies.createFactory ?? (config => new GuestWorkerFactory(config)))({
     workerId: options.workerId, registryRoot: options.paths.registryRoot, stateRoot: options.paths.stateRoot,
     journalDirectory: options.paths.factoryJournalDirectory, imageDigest: options.imageDigest, ...(options.image === undefined ? {} : { image: options.image }), network: options.network,
+    turnTimeoutMs,
     assertEnrollment: async context => authority(context.lease).assertEnrollment(currentEnrollment(context)),
     assertDeleted: async lease => authority(lease).assertDeleted(lease),
     policy: async (context, manifest) => {

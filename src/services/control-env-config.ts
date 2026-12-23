@@ -17,6 +17,7 @@ import { validateControlConfiguration, type ControlConfiguration, type ControlS3
 import { S3BackupRepository, type S3BackupEnvironment } from '../backup/s3.ts';
 import { AssignmentPolicy, type AssignmentAuthorization } from './gateway-policy.ts';
 import { validateWorkerTemplate, type WorkerTemplate } from './worker-config.ts';
+import { assertWorkerTurnRpcBudget } from '../worker/turn-budget.ts';
 
 export const CONTROL_STATE_PATH = '/dstack/persistent/tee-agents-control';
 export const CONTROL_BACKUP_MOUNT = '/mnt/tee-agents-backup';
@@ -123,6 +124,7 @@ export function validateSealedControlConfiguration(raw: unknown): SealedControlC
   new FileCheckpointStore(config.paths.checkpoints, { limits: config.limits.checkpoint });
   value.documents.release = { ...validatePoolRelease(value.documents.release) };
   value.documents.workerTemplate = validateWorkerTemplate(value.documents.workerTemplate);
+  assertWorkerTurnRpcBudget(value.documents.workerTemplate.turnTimeoutMs, config.requestTimeoutMs);
   invariant(value.documents.inferencePolicy?.limits && Object.hasOwn(value.documents.inferencePolicy.limits, 'maxConcurrentRequests'), 'CONTROL_BOOTSTRAP', 'Explicit inference concurrency is required.');
   value.documents.inferencePolicy = validateInferencePolicy(value.documents.inferencePolicy);
   const { release, workerTemplate, phalaTemplate, inferencePolicy } = value.documents;

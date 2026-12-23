@@ -3,7 +3,8 @@ import {
   verifyDeploymentImageProvenance, verifyComposeManagerDeploymentImageProvenance,
 } from '@nearai/inference-sdk/node';
 import type { InferenceClientOptions, MeasuredDeployment } from '@nearai/inference-sdk/node';
-import { requireInference } from './errors.ts';
+import { checkSignal, requireInference } from './errors.ts';
+import { sdkFetchInferenceError } from './sdk-errors.ts';
 import { matchDeployment, validatePolicy } from './policy.ts';
 import type { DeploymentApproval, InferenceClientFactory, InferencePolicy } from './types.ts';
 
@@ -56,9 +57,17 @@ export function createNearClientFactory(input: InferencePolicy, apiKey: string, 
     // One instance per admitted request: response records are never shared.
     const sdk = new InferenceClient(options);
     return {
-      fetch: (body, signal) => sdk.fetch(NEAR_CHAT_ENDPOINT, {
-        method: 'POST', headers: { 'content-type': 'application/json' }, body, signal,
-      }),
+      fetch: async (body, signal) => {
+        checkSignal(signal);
+        try {
+          return await sdk.fetch(NEAR_CHAT_ENDPOINT, {
+            method: 'POST', headers: { 'content-type': 'application/json' }, body, signal,
+          });
+        } catch (error) {
+          checkSignal(signal);
+          throw sdkFetchInferenceError(error);
+        }
+      },
       verifyResponse: id => sdk.verifyResponse(id),
       retryableReceiptError: error => {
         const sdkError = getSdkError(error);

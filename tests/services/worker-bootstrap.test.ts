@@ -107,12 +107,28 @@ test('bootstrap binds authority only after authorization, then composes package,
   assert.equal((await worker.rpc.execute('enroll', f.enrollment, 'valid-controller-token-123')).status, 'ready');
   assert.equal(f.state.connects, 2); assert.equal(f.state.downloads, 1); assert.equal(f.state.storageConnects, 1); assert.ok(f.state.fullEnrollments >= 3);
   assert.equal(f.state.factoryOptions?.workerId, f.options.workerId); assert.equal(f.state.factoryOptions?.imageDigest, f.options.imageDigest);
+  assert.equal(f.state.factoryOptions?.turnTimeoutMs, 120000);
   assert.notEqual(f.state.factoryOptions?.journalDirectory, f.options.paths.rpcJournalDirectory);
   assert.equal(f.state.relay?.capabilities.inference.length, 43); assert.equal(f.state.relay?.capabilities.market?.length, 43);
   const turn = await worker.rpc.execute('turn', { operationId: 'message', messageId: 'message', text: 'synthetic turn', lease: f.lease }, 'valid-controller-token-123');
   assert.equal(turn.status, 'completed'); assert.equal(turn.checkpoint?.id, f.state.committed?.id); assert.equal(f.state.starts, 2);
   const suspended = await worker.rpc.execute('suspend', { operationId: 'suspend', lease: f.lease }, 'valid-controller-token-123');
   assert.equal(suspended.status, 'suspended'); assert.equal((await worker.rpc.health()).everAssigned, true);
+});
+test('bootstrap passes the explicit trusted whole-turn timeout to the guest factory', async t => {
+  const f = await fixture(t); f.options.turnTimeoutMs = 180000; f.options.requestTimeoutMs = 1000;
+  const worker = await createWorkerBootstrap(f.options, f.dependencies); t.after(() => worker.close());
+  assert.equal(f.state.factoryOptions?.turnTimeoutMs, 180000);
+  f.options.turnTimeoutMs = 1000;
+  assert.equal(f.state.factoryOptions?.turnTimeoutMs, 180000);
+});
+
+test('direct bootstrap rejects invalid whole-turn settings before identity reads or dependency effects', async t => {
+  const f = await fixture(t);
+  for (const turnTimeoutMs of [0, 999, 180001, 1000.5, NaN, Infinity]) {
+    await assert.rejects(createWorkerBootstrap({ ...f.options, certificatePath: '/absent-synthetic-certificate', turnTimeoutMs }, f.dependencies), { code: 'TURN_TIMEOUT_CONFIG' });
+  }
+  assert.equal(f.state.factoryOptions, undefined); assert.equal(f.state.preflight, 0); assert.equal(f.state.connects, 0);
 });
 test('bootstrap retains full restore enrollment and restores files before runtime start', async t => {
   const f = await fixture(t, true), worker = await createWorkerBootstrap(f.options, f.dependencies); t.after(() => worker.close());

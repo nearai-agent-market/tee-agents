@@ -244,7 +244,11 @@ export class RemoteCheckpointStore implements CheckpointStore {
   }
   private async request(action: TransferAction, checkpoint: CheckpointRef, guard: OperationGuard, fields: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
     invariant(!this.closed, 'TRANSFER_CLOSED', 'Remote checkpoint client is closed.', 503); await active(guard);
-    if (Date.now() >= this.destination.validUntil - 1000) {
+    // The native channel bounds the entire response by both request timeout and
+    // remaining identity lifetime. Refresh before dispatch, never after an
+    // uncertain POST, so an old identity does not prematurely truncate commit.
+    const operationWindow = Math.max(1000, Math.min(this.options.connection.requestTimeoutMs ?? 30_000, this.options.connection.identityLifetimeMs ?? 60_000) - 1000);
+    if (Date.now() >= this.destination.validUntil - operationWindow) {
       const destination = await connectVerifiedDestination({ ...this.options.connection, signal: guard.signal, maxResponseBytes: 64 * 1024 * 1024 });
       if (this.closed) { destination.close(); throw new PlatformError('TRANSFER_CLOSED', 'Remote checkpoint client is closed.', 503); }
       this.destination.close(); this.destination = destination;

@@ -44,6 +44,7 @@ try {
     paths:{registryRoot:join(base,'packages'),stateRoot:join(base,'state'),rpcJournalDirectory:join(base,'rpc'),factoryJournalDirectory:join(base,'factory'),checkpointRoot:join(base,'snapshots')},
     relay:{host:'172.30.0.1',port:4301,origin:'http://172.30.0.1:4301'},connections,modelProfiles:raw.modelProfiles as WorkerBootstrapOptions['modelProfiles'],
     ...(raw.requestTimeoutMs === undefined ? {} : {requestTimeoutMs:raw.requestTimeoutMs as number}),
+    ...(raw.turnTimeoutMs === undefined ? {} : {turnTimeoutMs:raw.turnTimeoutMs}),
   };
   // Public identity metadata only; no key, prompt, source or capability is logged.
   await writeFile(join(base,'bootstrap-status.json'),JSON.stringify({bootstrapId,instanceId,workerId:raw.workerId,hostname:identity.hostname}),{mode:0o600});

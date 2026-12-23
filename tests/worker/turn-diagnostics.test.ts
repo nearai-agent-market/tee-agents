@@ -35,7 +35,7 @@ test('original timed-out turn is durable before failed checkpoint and survives c
     runtime: { start: async () => {}, stop: async () => {}, quiesce: async () => { events.push('quiesce'); },
       runTurn: async () => {
         events.push('turn');
-        await f.service.execute('gateway-failed', { lease: f.lease, messageId: f.message.id, diagnostic: { stage: 'upstream', code: 'INFERENCE_UPSTREAM', status: 502 } }, 'worker');
+        await f.service.execute('gateway-failed', { lease: f.lease, messageId: f.message.id, diagnostic: { stage: 'upstream', code: 'INFERENCE_SDK_PROVENANCE_IMAGE_REQUEST_FAILED', status: 502 } }, 'worker');
         throw new TurnFailureError(turnFailureDiagnostic('wait', new DOMException('private model text', 'TimeoutError')));
       } },
     checkpoints: {
@@ -55,7 +55,7 @@ test('original timed-out turn is durable before failed checkpoint and survives c
   await assert.rejects(supervisor.runTurn(f.message.id, 'private input'), { code: 'BACKUP_CAPACITY' });
   assert.deepEqual(events, ['turn', 'settled', 'quiesce', 'capture']); assert.equal(supervisor.phase, 'quarantined');
   const turn = f.store.latestTurnFailure(f.lease), checkpoint = f.store.checkpointFailure(f.lease), gateway = f.store.latestGatewayFailure(f.lease);
-  assert.equal(gateway?.stage, 'upstream'); assert.equal(gateway?.code, 'INFERENCE_UPSTREAM'); assert.equal(gateway?.status, 502);
+  assert.equal(gateway?.stage, 'upstream'); assert.equal(gateway?.code, 'INFERENCE_SDK_PROVENANCE_IMAGE_REQUEST_FAILED'); assert.equal(gateway?.status, 502);
   assert.equal(turn?.stage, 'wait'); assert.equal(turn?.code, 'OPERATION_TIMEOUT');
   assert.equal(checkpoint?.stage, 'capture'); assert.equal(checkpoint?.code, 'BACKUP_CAPACITY');
   assert.equal(f.store.messages(f.scope)[0]?.status, 'interrupted'); assert.equal(f.store.messages(f.scope)[0]?.outputRef, undefined);

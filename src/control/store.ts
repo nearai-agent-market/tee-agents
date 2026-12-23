@@ -623,6 +623,14 @@ export class ControlStore {
       return { epoch: this.authority.epoch, tombstoned: this.authority.contains(scope), threadStatus: thread.status, binding, generation, effects };
     });
   }
+  /** Operator diagnostic scope; no lease, assignment or recovery authority is issued. */
+  observeInferenceScope(scope: ThreadScope) {
+    const thread = this.mutable(scope);
+    // This is a read-only thread-lifetime observation. An interrupted or
+    // quarantined worker needs no live lease to inspect its retained receipts.
+    return { epoch: this.authority.epoch, deploymentId: thread.deploymentId, generation: thread.generation,
+      threadStatus: thread.status, workerId: thread.workerId, packageDigest: thread.packageDigest, imageDigest: thread.imageDigest };
+  }
   /** Receipt observation requires current active authority; it never creates or reopens a lease. */
   observeMessageReceipt(scope: ThreadScope, assignmentId: string, generation: number, effectId: string) {
     identifier(assignmentId); identifier(effectId);

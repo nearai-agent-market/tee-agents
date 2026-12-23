@@ -8,6 +8,7 @@ import { GuestWorkerFactory, type GuestWorkerFactoryOptions } from '../../src/wo
 import type { WorkerContext } from '../../src/worker/coordinator.ts';
 import type { CommandResult } from '../../src/worker/processes.ts';
 import { PlatformError } from '../../src/core/errors.ts';
+import { TurnFailureError } from '../../src/worker/turn-diagnostics.ts';
 
 const imageDigest = `sha256:${'b'.repeat(64)}`;
 async function fixture(t: TestContext, tools = '[files]') {
@@ -65,6 +66,61 @@ test('guest factory rejects worker, version and authoritative enrollment mismatc
   f.state.authorized = false;
   await assert.rejects(f.factory.createWorker(f.context), { code: 'ENROLLMENT_DENIED' });
   assert.equal(f.commands.length, 0);
+});
+
+test('direct guest factory rejects invalid trusted whole-turn settings before Docker effects', async t => {
+  const f = await fixture(t);
+  for (const turnTimeoutMs of [null, '180000', 0, 999, 180001, 1500.5, NaN, Infinity]) {
+    assert.throws(() => new GuestWorkerFactory({ ...f.options, turnTimeoutMs } as GuestWorkerFactoryOptions), { code: 'TURN_TIMEOUT_CONFIG' });
+  }
+  assert.equal(f.commands.length, 0);
+});
+
+test('guest factory propagates its trusted timeout into the actual OpenCode wait and cancellation', async t => {
+  for (const configured of [undefined, 180000, 1000]) await t.test(String(configured ?? 'legacy-default'), async t => {
+    const f = await fixture(t), observedTimeouts: number[] = [];
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    t.mock.method(AbortSignal, 'timeout', (milliseconds: number) => { observedTimeouts.push(milliseconds); return timeout(milliseconds); });
+    f.state.respond = args => {
+      if (args[1] === 'run') { f.state.container = true; return { code: 0, stdout: 'synthetic-container' }; }
+      if (args[1] === 'inspect' && args[3] === '{{json .NetworkSettings.Networks}}') return { code: 0, stdout: JSON.stringify({ 'test-internal': { IPAddress: '172.30.0.2' } }) };
+      return undefined;
+    };
+    let waitEntered = false;
+    t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      if (url.pathname === '/api/info') return Response.json({ version: '2.6.7' });
+      if (url.pathname.endsWith('/wait')) {
+        waitEntered = true;
+        assert.equal(observedTimeouts.at(-1), configured ?? 120000);
+        if (configured !== 1000) throw new DOMException('Synthetic timeout', 'TimeoutError');
+        const signal = init?.signal; assert(signal);
+        // Keep the process referenced while the real AbortSignal timeout is exercised.
+        return new Promise<Response>((_resolve, reject) => {
+          const fallback = setTimeout(() => reject(new Error('Configured timeout did not cancel the wait.')), 5000);
+          signal.addEventListener('abort', () => { clearTimeout(fallback); reject(signal.reason); }, { once: true });
+        });
+      }
+      if (init?.method === 'GET') return new Response(null, { status: 404 });
+      return Response.json({});
+    });
+    const options = { ...f.options, ...(configured === undefined ? {} : { turnTimeoutMs: configured }) };
+    const factory = new GuestWorkerFactory(options);
+    // The factory snapshots the trusted option; later object mutation cannot extend it.
+    options.turnTimeoutMs = 180000;
+    const resources = await factory.createWorker(f.context);
+    await resources.runtime.start(f.context.lease, f.context.version);
+    const started = Date.now();
+    try {
+      await assert.rejects(resources.runtime.runTurn('message', 'Synthetic public fixture.', f.context.guard), error => {
+        assert(error instanceof TurnFailureError); assert.deepEqual(error.diagnostic, { stage: 'wait', code: 'OPERATION_TIMEOUT' }); return true;
+      });
+      assert.equal(waitEntered, true);
+      if (configured === 1000) assert(Date.now() - started >= 900 && Date.now() - started < 5000);
+      const runtimeConfig = JSON.parse(await readFile(join(f.options.stateRoot, 'trusted', 'opencode.json'), 'utf8'));
+      assert.equal(Object.hasOwn(runtimeConfig, 'turnTimeoutMs'), false);
+    } finally { await resources.runtime.stop(); }
+  });
 });
 
 test('guest paths must be canonical, disjoint and free of symlink ancestors', async t => {

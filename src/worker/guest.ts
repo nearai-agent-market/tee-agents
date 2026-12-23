@@ -12,6 +12,7 @@ import { trustedOpenCodeConfig, type TrustedRuntimePolicy } from './config.ts';
 import { OpenCodeRuntime } from './opencode.ts';
 import { DockerRuntimeBoundary, runBoundedCommand, type CommandRunner } from './processes.ts';
 import { sameRpcLease, validateRpcLease } from './rpc.ts';
+import { workerTurnTimeout } from './turn-budget.ts';
 
 export interface GuestWorkerFactoryOptions {
   workerId: string;
@@ -25,6 +26,8 @@ export interface GuestWorkerFactoryOptions {
   image?: string;
   /** Existing dedicated internal Docker network, configured by the trusted bootstrap. */
   network: string;
+  /** Trusted supervisor budget, not an agent/package/model setting. */
+  turnTimeoutMs?: number;
   assertEnrollment(context: WorkerContext): Promise<void>;
   assertDeleted(lease: Lease): Promise<void>;
   policy(context: WorkerContext, manifest: AgentManifest): TrustedRuntimePolicy | Promise<TrustedRuntimePolicy>;
@@ -67,6 +70,7 @@ export class GuestWorkerFactory {
   private readonly image: string;
   private readonly command: CommandRunner;
   private readonly containerName: string;
+  private readonly turnTimeoutMs: number;
   private creating = false;
   private terminal = false;
   private runtime: OpenCodeRuntime | undefined;
@@ -75,6 +79,7 @@ export class GuestWorkerFactory {
 
   constructor(options: GuestWorkerFactoryOptions) {
     identifier(options.workerId); digest(options.imageDigest);
+    this.turnTimeoutMs = workerTurnTimeout(options.turnTimeoutMs);
     this.image = options.image ?? options.imageDigest;
     invariant(/^(?:[A-Za-z0-9./:_-]+@)?sha256:[0-9a-f]{64}$/.test(this.image) && (this.image === options.imageDigest || this.image.endsWith(`@${options.imageDigest}`)), 'RUNTIME_IMAGE', 'Guest image must match its immutable deployment digest.');
     const roots = [options.registryRoot, options.stateRoot, options.journalDirectory];
@@ -224,7 +229,7 @@ export class GuestWorkerFactory {
       for (const root of roots) { await this.active(context); await mkdir(root.directory, { mode: 0o700 }); }
       await syncDirectory(this.options.stateRoot);
       const boundary = new DockerRuntimeBoundary({ name: this.containerName, image: this.image, roots, trustedConfigDirectory: path.join(this.options.stateRoot, 'trusted'), agentPackageDirectory: agent, network: this.options.network, command: this.command });
-      const runtime = new OpenCodeRuntime({ boundary, baseURL: () => boundary.apiURL(), policy }); this.runtime = runtime;
+      const runtime = new OpenCodeRuntime({ boundary, baseURL: () => boundary.apiURL(), policy, turnTimeoutMs: this.turnTimeoutMs }); this.runtime = runtime;
       return {
         roots,
         runtime: {

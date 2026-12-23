@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createHash } from 'node:crypto';
 import { validateWorkerBootstrapConfiguration, validateWorkerTemplate, workerEnvironmentDigest } from '../../src/services/worker-config.ts';
 
 function template() {
@@ -12,6 +13,29 @@ function template() {
   };
 }
 type Fixture = ReturnType<typeof template>;
+test('legacy worker normalization and sealed environment digest remain byte-for-byte unchanged', () => {
+  const approved = validateWorkerTemplate(template());
+  assert.equal(Object.hasOwn(approved, 'turnTimeoutMs'), false);
+  assert.equal(createHash('sha256').update(JSON.stringify(approved)).digest('hex'), 'ba47c1ee4d09c39c6819395ca8f05fdc22de6c562f7b349b4772d74081667de4');
+  assert.equal(workerEnvironmentDigest('legacy-bootstrap', JSON.stringify({ ...approved, workerId: 'worker-id' })), 'b56f0562f5c43447b912a62640b504074366a04676a1d4388564a12decd93b64');
+});
+
+test('whole-turn timeout is an optional bounded trusted field, independent of listener body timeout', () => {
+  for (const turnTimeoutMs of [1000, 120000, 180000]) {
+    const raw = { ...template(), requestTimeoutMs: 1000, turnTimeoutMs };
+    assert.equal(validateWorkerTemplate(raw).turnTimeoutMs, turnTimeoutMs);
+    assert.equal(validateWorkerBootstrapConfiguration({ ...raw, workerId: 'worker-id' }).turnTimeoutMs, turnTimeoutMs);
+  }
+  for (const turnTimeoutMs of [null, '180000', 0, 999, 180001, 1500.5, NaN, Infinity, Number.MAX_SAFE_INTEGER]) {
+    const raw = { ...template(), turnTimeoutMs };
+    assert.throws(() => validateWorkerTemplate(raw), { code: 'TURN_TIMEOUT_CONFIG' });
+    assert.throws(() => validateWorkerBootstrapConfiguration({ ...raw, workerId: 'worker-id' }), { code: 'TURN_TIMEOUT_CONFIG' });
+  }
+  const raw = template();
+  Object.assign(raw.modelProfiles.confidential, { turnTimeoutMs: 180000 });
+  assert.throws(() => validateWorkerTemplate(raw), { code: 'BOOTSTRAP_CONFIG' });
+});
+
 test('environment receipt changes for exact byte changes and rejects missing or oversized input', () => {
   const original = workerEnvironmentDigest('receipt', '{"setting":1}');
   assert.equal(original, '24554f8c89ad8d9848453031451a26aef7d17ee254f5c91088e92fec55a558f2');

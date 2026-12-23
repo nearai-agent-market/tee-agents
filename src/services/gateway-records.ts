@@ -14,6 +14,8 @@ CREATE TABLE IF NOT EXISTS records(tenant TEXT NOT NULL,thread TEXT NOT NULL,ass
 CREATE TABLE IF NOT EXISTS deleted(tenant TEXT NOT NULL,thread TEXT NOT NULL,PRIMARY KEY(tenant,thread)) STRICT;
 `;
 type Row = { body: string; digest: string };
+export interface InferenceEvidenceSummary { observedAt: number; verifiedReceipts: number; completionTokens: number; totalTokens: number }
+const EVIDENCE_RECORD_LIMIT = 1000, EVIDENCE_BYTE_LIMIT = 1024 * 1024, EVIDENCE_RECORD_BYTES = 4096;
 
 /** One trusted SQLite owner on the encrypted control disk. No paths or proofs come from agents. */
 export class GatewayRecords implements DurableMarketRecords, ArtifactRepository {
@@ -114,6 +116,50 @@ export class GatewayRecords implements DurableMarketRecords, ArtifactRepository 
     invariant(evidence.signatureKind === 'provider_tee' && typeof evidence.completionId === 'string' && evidence.completionId.length <= 256, 'GATEWAY_EVIDENCE', 'Verified inference metadata is required.');
     const id = 'completion-' + createHash('sha256').update(evidence.completionId).digest('hex');
     this.#put(scope, 'inference', id, JSON.stringify(evidence));
+  }
+  /** Existing verified receipts for the entire thread, including prior generations.
+   * Evidence is persisted before output release; no turn/release outcome is stored here. */
+  async summarizeInferenceEvidence(scope: ThreadScope): Promise<InferenceEvidenceSummary> {
+    this.#scope(scope);
+    this.#db.exec('BEGIN');
+    try {
+      // Enumerate only bounded scalar metadata first. Corrupt oversized IDs,
+      // digests or bodies must not be loaded before their limits are checked.
+      const rows = this.#db.prepare(`SELECT rowid AS rowId,length(CAST(id AS BLOB)) AS idBytes,
+        length(CAST(assignment AS BLOB)) AS assignmentBytes,length(CAST(body AS BLOB)) AS bytes,
+        length(CAST(digest AS BLOB)) AS digestBytes FROM records
+        WHERE tenant=? AND thread=? AND kind='inference' ORDER BY rowid LIMIT 1001`).all(scope.tenantId, scope.threadId);
+      invariant(rows.length <= EVIDENCE_RECORD_LIMIT, 'INFERENCE_EVIDENCE_INCOMPLETE', 'The complete inference evidence summary exceeds its fixed limit.', 409);
+      let bytes = 0, completionTokens = 0, totalTokens = 0;
+      for (const row of rows) {
+        invariant(typeof row.bytes === 'number' && Number.isSafeInteger(row.bytes) && row.bytes > 0
+          && row.bytes <= Math.min(this.#maxRecordBytes, EVIDENCE_RECORD_BYTES), 'INFERENCE_EVIDENCE_INVALID', 'Stored inference evidence is invalid.', 409);
+        bytes += row.bytes;
+        invariant(bytes <= EVIDENCE_BYTE_LIMIT, 'INFERENCE_EVIDENCE_INCOMPLETE', 'The complete inference evidence summary exceeds its fixed limit.', 409);
+        invariant(row.assignmentBytes === 0 && row.idBytes === 75 && row.digestBytes === 64, 'INFERENCE_EVIDENCE_INVALID', 'Stored inference evidence is invalid.', 409);
+      }
+      for (const row of rows) {
+        const stored = this.#db.prepare("SELECT id,body,digest FROM records WHERE rowid=? AND tenant=? AND thread=? AND assignment='' AND kind='inference'").get(row.rowId!, scope.tenantId, scope.threadId) as (Row & { id: string }) | undefined;
+        invariant(stored && Buffer.byteLength(stored.body) === row.bytes && createHash('sha256').update(stored.body).digest('hex') === stored.digest,
+          'INFERENCE_EVIDENCE_INVALID', 'Stored inference evidence is invalid.', 409);
+        let value: unknown;
+        try { value = JSON.parse(stored.body); } catch { invariant(false, 'INFERENCE_EVIDENCE_INVALID', 'Stored inference evidence is invalid.', 409); }
+        invariant(value && typeof value === 'object' && !Array.isArray(value), 'INFERENCE_EVIDENCE_INVALID', 'Stored inference evidence is invalid.', 409);
+        const evidence = value as Record<string, unknown>;
+        invariant(Object.keys(evidence).length === 7 && Object.keys(evidence).every(key => ['completionId', 'model', 'policyVersion', 'signatureKind', 'completionTokens', 'totalTokens', 'outputBytes'].includes(key))
+          && evidence.signatureKind === 'provider_tee' && typeof evidence.completionId === 'string' && evidence.completionId.length > 0 && evidence.completionId.length <= 256
+          && stored.id === 'completion-' + createHash('sha256').update(evidence.completionId).digest('hex')
+          && typeof evidence.model === 'string' && /^[\w.-]+\/[\w./-]+$/.test(evidence.model)
+          && typeof evidence.policyVersion === 'string' && /^[\w.-]{1,100}$/.test(evidence.policyVersion)
+          && [evidence.completionTokens, evidence.totalTokens, evidence.outputBytes].every(value => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
+          && Number(evidence.completionTokens) <= Number(evidence.totalTokens), 'INFERENCE_EVIDENCE_INVALID', 'Stored inference evidence is invalid.', 409);
+        completionTokens += Number(evidence.completionTokens); totalTokens += Number(evidence.totalTokens);
+        invariant(Number.isSafeInteger(completionTokens) && Number.isSafeInteger(totalTokens), 'INFERENCE_EVIDENCE_INCOMPLETE', 'Inference evidence token totals exceed their safe integer limit.', 409);
+      }
+      this.#scope(scope);
+      this.#db.exec('COMMIT');
+      return { observedAt: Date.now(), verifiedReceipts: rows.length, completionTokens, totalTokens };
+    } catch (error) { this.#db.exec('ROLLBACK'); throw error; }
   }
   async removeThread(scope: ThreadScope): Promise<void> {
     invariant(!this.#closed, 'GATEWAY_CLOSED', 'Gateway records are closed.');

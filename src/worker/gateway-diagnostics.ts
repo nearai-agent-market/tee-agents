@@ -1,8 +1,10 @@
 import { invariant } from '../core/errors.ts';
+import { sdkInferenceErrorCodes } from '../inference/sdk-error-codes.ts';
 
 export const gatewayFailureStages = ['authorize', 'connect', 'capability', 'upstream', 'response'] as const;
 export type GatewayFailureStage = typeof gatewayFailureStages[number];
-const codes = new Set([
+const codes = new Set<string>([
+  ...sdkInferenceErrorCodes,
   'UNKNOWN', 'OPERATION_TIMEOUT', 'OPERATION_CANCELLED', 'UPSTREAM_REJECTED',
   'INFERENCE_POLICY', 'INFERENCE_REQUEST', 'INFERENCE_MODEL', 'INFERENCE_QUEUE_FULL',
   'INFERENCE_QUEUE_TIMEOUT', 'INFERENCE_CANCELLED', 'INFERENCE_DEADLINE', 'INFERENCE_UPSTREAM',

@@ -1,12 +1,15 @@
 import { PlatformError } from '../core/errors.ts';
+import { isSdkInferenceErrorCode, type SdkInferenceErrorCode } from './sdk-error-codes.ts';
 
-export type InferenceErrorCode =
+type BaseInferenceErrorCode =
   | 'INFERENCE_POLICY' | 'INFERENCE_REQUEST' | 'INFERENCE_MODEL'
   | 'INFERENCE_QUEUE_FULL' | 'INFERENCE_QUEUE_TIMEOUT' | 'INFERENCE_CANCELLED'
   | 'INFERENCE_DEADLINE' | 'INFERENCE_UPSTREAM' | 'INFERENCE_RESPONSE'
   | 'INFERENCE_LIMIT' | 'INFERENCE_VERIFICATION' | 'INFERENCE_CLOSED';
 
-const messages: Record<InferenceErrorCode, string> = {
+export type InferenceErrorCode = BaseInferenceErrorCode | SdkInferenceErrorCode;
+
+const messages: Record<BaseInferenceErrorCode, string> = {
   INFERENCE_POLICY: 'The required inference policy is unavailable or invalid.',
   INFERENCE_REQUEST: 'The inference request is unsupported.',
   INFERENCE_MODEL: 'The requested model is not approved.',
@@ -27,8 +30,8 @@ export class InferenceError extends PlatformError {
       : code === 'INFERENCE_DEADLINE' || code === 'INFERENCE_QUEUE_TIMEOUT' ? 504
       : code === 'INFERENCE_CANCELLED' ? 409
       : code === 'INFERENCE_POLICY' || code === 'INFERENCE_CLOSED' ? 503
-      : code === 'INFERENCE_UPSTREAM' || code === 'INFERENCE_VERIFICATION' || code === 'INFERENCE_RESPONSE' ? 502 : 400;
-    super(code, messages[code], status);
+      : isSdkInferenceErrorCode(code) || code === 'INFERENCE_UPSTREAM' || code === 'INFERENCE_VERIFICATION' || code === 'INFERENCE_RESPONSE' ? 502 : 400;
+    super(code, isSdkInferenceErrorCode(code) ? 'The inference SDK request failed.' : messages[code], status);
   }
 }
 

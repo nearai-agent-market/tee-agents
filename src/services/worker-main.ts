@@ -9,7 +9,7 @@ import { readPrivateFile, readPrivateJson } from './config-file.ts';
 try {
   invariant(process.argv.length === 3 && process.getuid?.() === 1000, 'WORKER_CONFIG', 'Run the trusted worker as UID1000 with one private configuration-file path.');
   const raw = await readPrivateJson(process.argv[2]!);
-  invariant(Object.keys(raw).every(key => ['workerId', 'bootstrapId', 'environmentDigest', 'expectedInstanceId', 'imageDigest', 'image', 'network', 'certificatePath', 'privateKeyPath', 'dstackEndpoint', 'paths', 'connections', 'relay', 'modelProfiles', 'checkpointLimits', 'requestTimeoutMs', 'port'].includes(key)), 'WORKER_CONFIG', 'Unknown worker configuration field.');
+  invariant(Object.keys(raw).every(key => ['workerId', 'bootstrapId', 'environmentDigest', 'expectedInstanceId', 'imageDigest', 'image', 'network', 'certificatePath', 'privateKeyPath', 'dstackEndpoint', 'paths', 'connections', 'relay', 'modelProfiles', 'checkpointLimits', 'requestTimeoutMs', 'turnTimeoutMs', 'port'].includes(key)), 'WORKER_CONFIG', 'Unknown worker configuration field.');
   invariant(typeof raw.privateKeyPath === 'string' && typeof raw.certificatePath === 'string', 'WORKER_CONFIG', 'Private TLS configuration files are required.');
   invariant(raw.network === 'tee-runtime' && (raw.relay as { host?: unknown; port?: unknown })?.host === '172.30.0.1' && (raw.relay as { port?: unknown })?.port === 4301, 'WORKER_CONFIG', 'Worker settings differ from the measured exclusive-network policy.');
   invariant(raw.paths && typeof raw.paths === 'object', 'WORKER_CONFIG', 'Trusted worker roots are required.');

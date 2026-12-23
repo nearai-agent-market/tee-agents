@@ -4,6 +4,7 @@ import { invariant } from '../core/errors.ts';
 import { digest, identifier, positiveInteger } from '../core/validate.ts';
 import { DstackVerifier, validatePolicy, type AttestationPolicy } from '../providers/attestation.ts';
 import type { WorkerBootstrapOptions } from './worker-bootstrap.ts';
+import { workerTurnTimeout } from '../worker/turn-budget.ts';
 
 export interface WorkerTemplate {
   imageDigest: string;
@@ -15,6 +16,7 @@ export interface WorkerTemplate {
   modelProfiles: WorkerBootstrapOptions['modelProfiles'];
   connections: WorkerBootstrapOptions['connections'];
   requestTimeoutMs?: number;
+  turnTimeoutMs?: number;
 }
 export interface WorkerBootstrapConfiguration extends WorkerTemplate { workerId: string }
 /** Hash the exact received sealed values using the controller's canonical environment ordering. */
@@ -70,7 +72,7 @@ function destination(raw: unknown): WorkerTemplate['connections']['authority'] {
 }
 const required = ['imageDigest', 'image', 'gatewayDomain', 'port', 'tlsRootSpkiSha256', 'dstackEndpoint', 'modelProfiles', 'connections'] as const;
 function validate(raw: unknown, hasWorkerId: boolean): WorkerBootstrapConfiguration | WorkerTemplate {
-  fields(raw, hasWorkerId ? [...required, 'workerId'] : required, ['requestTimeoutMs']);
+  fields(raw, hasWorkerId ? [...required, 'workerId'] : required, ['requestTimeoutMs', 'turnTimeoutMs']);
   if (hasWorkerId) identifier(raw.workerId as string);
   invariant(typeof raw.imageDigest === 'string', 'BOOTSTRAP_CONFIG', 'An immutable runtime image digest is required.'); digest(raw.imageDigest);
   invariant(typeof raw.image === 'string' && raw.image.length <= 512 && /^[A-Za-z0-9./:_-]+@sha256:[a-f0-9]{64}$/.test(raw.image) && raw.image.endsWith(`@${raw.imageDigest}`), 'BOOTSTRAP_CONFIG', 'The published immutable image must match its approved digest.');
@@ -79,6 +81,7 @@ function validate(raw: unknown, hasWorkerId: boolean): WorkerBootstrapConfigurat
   invariant(typeof raw.gatewayDomain === 'string' && raw.gatewayDomain.split('.').length >= 2 && raw.gatewayDomain.split('.').every(label => label.length > 0 && label.length <= 63 && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label)) && `${'a'.repeat(40)}-${port}s.${raw.gatewayDomain}`.length <= 253, 'BOOTSTRAP_CONFIG', 'The gateway requires a canonical DNS domain for exact instance routing.');
   invariant(typeof raw.tlsRootSpkiSha256 === 'string' && /^[a-f0-9]{64}$/.test(raw.tlsRootSpkiSha256), 'BOOTSTRAP_CONFIG', 'An operator-approved TLS root CA digest is required.');
   if (raw.requestTimeoutMs !== undefined) positiveInteger(raw.requestTimeoutMs as number, 900_000);
+  workerTurnTimeout(raw.turnTimeoutMs);
   invariant(raw.modelProfiles && typeof raw.modelProfiles === 'object' && !Array.isArray(raw.modelProfiles), 'BOOTSTRAP_CONFIG', 'Explicit model profiles are required.');
   const names = Object.keys(raw.modelProfiles);
   invariant(names.length > 0 && names.length <= 32 && names.every(name => /^[a-z][a-z0-9-]{0,62}$/.test(name)), 'BOOTSTRAP_CONFIG', 'Model profiles must have bounded names and count.');
@@ -93,7 +96,7 @@ function validate(raw: unknown, hasWorkerId: boolean): WorkerBootstrapConfigurat
   fields(raw.connections, ['authority', 'packages', 'storage', 'gateway']);
   const connections = { authority: destination(raw.connections.authority), packages: destination(raw.connections.packages), storage: destination(raw.connections.storage), gateway: destination(raw.connections.gateway) };
   invariant(new Set(Object.values(connections).map(connection => connection.policy.expectedInstanceId)).size === 1, 'BOOTSTRAP_CONFIG', 'This assembly requires one approved control instance.');
-  return { imageDigest: raw.imageDigest, image: raw.image, gatewayDomain: raw.gatewayDomain, port, tlsRootSpkiSha256: raw.tlsRootSpkiSha256, dstackEndpoint: raw.dstackEndpoint, modelProfiles, connections, ...(raw.requestTimeoutMs === undefined ? {} : { requestTimeoutMs: raw.requestTimeoutMs as number }), ...(hasWorkerId ? { workerId: raw.workerId as string } : {}) };
+  return { imageDigest: raw.imageDigest, image: raw.image, gatewayDomain: raw.gatewayDomain, port, tlsRootSpkiSha256: raw.tlsRootSpkiSha256, dstackEndpoint: raw.dstackEndpoint, modelProfiles, connections, ...(raw.requestTimeoutMs === undefined ? {} : { requestTimeoutMs: raw.requestTimeoutMs as number }), ...(raw.turnTimeoutMs === undefined ? {} : { turnTimeoutMs: raw.turnTimeoutMs as number }), ...(hasWorkerId ? { workerId: raw.workerId as string } : {}) };
 }
 /** Pure validation before controller provisioning; per-worker identity cannot be supplied here. */
 export function validateWorkerTemplate(raw: unknown): WorkerTemplate { return validate(raw, false); }

@@ -33,8 +33,8 @@ The latest local cross-service integration passed two parallel OpenCode sessions
 fresh-worker continuation and real restic backup/restore with a single backup
 slot. Its cloud provider, attestation and inference remain synthetic. Commit
 `2e5f817` passed 840 tests with zero skips, type checking, build and the publication
-scan. The checkpoint queue and scoped gateway/turn diagnostics have not yet
-been deployed. A failure during checkpointing cannot overwrite the separately
+scan. The checkpoint queue and scoped gateway/turn diagnostics were subsequently
+deployed in the fresh public-fixture test below. A failure during checkpointing cannot overwrite the separately
 recorded original turn failure; all diagnostic fields exclude raw content.
 
 A fresh cloud test using the earlier `f96bbd6` images failed at its 17-minute
@@ -77,6 +77,29 @@ was independently confirmed absent. The exact cleanup timers and services were
 suspended. Together with the earlier failed tests, ten stopped CVMs retain
 200 GB of disks; retained bytes do not establish checkpoint recovery. No
 50-session acceptance or successful live cloud agent completion is claimed.
+
+At 01:29 UTC, a fresh `2e5f817` deployment again admitted two overlapping turns
+on distinct verified workers. Both recorded an upstream inference failure
+(`INFERENCE_UPSTREAM`, HTTP 502) about 6.5 seconds after admission, followed by
+`wait/OPERATION_TIMEOUT` at approximately 121 seconds. Both checkpoint transfers
+then recorded `capture/TRANSFER_UNCERTAIN`; no committed checkpoint or recovery
+was observed. The underlying SDK failure remains unidentified. The four owned
+dependencies were confirmed stopped at 01:35 UTC, retaining another 80 GB; the
+unused spare was confirmed absent and exact cleanup watchdogs were suspended.
+All fourteen retained CVMs are stopped, with 280 GB of disks still retained and
+potentially billable. No failed turn was replayed. This does not satisfy live
+agent completion, recovery or 50-session acceptance.
+
+Subsequent local changes retain finite SDK fetch failure codes, expose bounded
+operator-only thread receipt totals, and refresh a checkpoint channel before a
+POST when its remaining identity lifetime cannot cover the request window.
+An optional trusted turn timeout preserves the existing default and requires
+parent RPC headroom when explicitly configured. All 879 tests pass with zero
+skips, together with type checking and build. The assembled local two-session
+and fresh-worker continuation test also passes, using real OpenCode, TLS/mTLS
+and restic with synthetic inference, attestation and cloud provisioning. These
+changes have not been deployed and do not establish the cause of the failed
+cloud run or successful live recovery.
 
 An independent local OpenCode/NEAR diagnostic received four HTTP 200 SSE
 responses, all rejected before receipt verification. A separate public format

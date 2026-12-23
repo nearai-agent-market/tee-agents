@@ -12,6 +12,7 @@ import type { AddressInfo } from 'node:net';
 import type { CheckpointRef, Lease, OperationGuard, RuntimeVersion } from '../../src/core/contracts.ts';
 import { invariant } from '../../src/core/errors.ts';
 import { channelReportData, type AttestationPolicy } from '../../src/providers/attestation.ts';
+import type { ConnectionOptionsVerified } from '../../src/providers/channel.ts';
 import { FileCheckpointStore, type MutableRoot } from '../../src/storage/checkpoints.ts';
 import { CheckpointTransferService, RemoteCheckpointStore, type CheckpointTransferOptions } from '../../src/storage/transfer.ts';
 import { sameRpcLease } from '../../src/worker/rpc.ts';
@@ -94,7 +95,7 @@ async function fixture(t: TestContext, overrides: Partial<CheckpointTransferOpti
   return {
     directory, files, service, requests, backups, first, guard,
     get lease() { return lease; },
-    async client(localFiles = first.files) { const client = await RemoteCheckpointStore.connect({ files: localFiles, lease, connection: { origin, verifierOrigin, policy, ca: storage.cert, clientIdentity: identities.get(lease.workerId)! } }); clients.push(client); return client; },
+    async client(localFiles = first.files, limits: Pick<ConnectionOptionsVerified, 'identityLifetimeMs' | 'requestTimeoutMs'> = {}) { const client = await RemoteCheckpointStore.connect({ files: localFiles, lease, connection: { origin, verifierOrigin, policy, ca: storage.cert, clientIdentity: identities.get(lease.workerId)!, ...limits } }); clients.push(client); return client; },
     async next(checkpoint: CheckpointRef) { approved = checkpoint; lease = { ...lease, workerId: 'worker-b', generation: 2 }; return local('worker-b'); },
     revoke() { live = false; }, terminal() { terminal = true; live = false; },
     failBackup() { failBackup = true; }, dropCommit() { dropCommit = true; },
@@ -138,6 +139,67 @@ test('lost commit response never retries a mutation or reports successful captur
   await assert.rejects(client.capture({ lease: f.lease, version, roots: f.first.roots, interrupted: false, guard: f.guard() }), { code: 'TRANSFER_UNCERTAIN' });
   assert.equal(f.requests.filter(request => request.path.endsWith('/commit')).length, 1);
   assert.equal(f.backups.length, 1);
+});
+
+/** Hold the initial POST response using real elapsed time. The old identity
+ * then has >1s left, but less than the next commit's configured request budget. */
+function delayBegin(t: TestContext, service: CheckpointTransferService): void {
+  const execute = service.execute.bind(service);
+  t.mock.method(service, 'execute', async (...args: Parameters<typeof execute>) => {
+    const result = await execute(...args);
+    if (args[0] === 'begin') await new Promise(resolve => setTimeout(resolve, 1800));
+    return result;
+  });
+}
+function assertFreshCommit(requests: { path: string; peer: boolean; bytes: number }[]): void {
+  const begin = requests.findIndex(request => request.path.endsWith('/begin'));
+  const commit = requests.findIndex(request => request.path.endsWith('/commit'));
+  assert(begin >= 0 && commit > begin);
+  assert(requests.slice(begin + 1, commit).some(request => request.path.startsWith('/v1/attestation') && !request.peer && request.bytes === 0));
+  assert.equal(requests.filter(request => request.path.endsWith('/begin')).length, 1);
+  assert.equal(requests.filter(request => request.path.endsWith('/commit')).length, 1);
+}
+
+test('real TLS refreshes attestation before commit when the remaining identity cannot cover its request window', async t => {
+  const f = await fixture(t); delayBegin(t, f.service);
+  f.backupHook(async () => { await new Promise(resolve => setTimeout(resolve, 2800)); });
+  const client = await f.client(f.first.files, { identityLifetimeMs: 4000, requestTimeoutMs: 3500 });
+  const checkpoint = await client.capture({ lease: f.lease, version, roots: f.first.roots, interrupted: false, guard: f.guard() });
+  assertFreshCommit(f.requests); assert.deepEqual(f.backups, [checkpoint.id]);
+  assert.equal((await f.first.files.exportManifest(checkpoint, f.guard())).length > 0, true);
+});
+
+test('a refreshed commit with lost acknowledgement or cancellation is never sent twice', async t => {
+  for (const mode of ['lost-ack', 'cancel'] as const) await t.test(mode, async t => {
+    const f = await fixture(t); delayBegin(t, f.service);
+    const controller = new AbortController(), guard = { ...f.guard(), signal: controller.signal }, release = deferred(), entered = deferred();
+    if (mode === 'lost-ack') f.dropCommit();
+    else f.backupHook(async () => { entered.resolve(); await release.promise; });
+    const client = await f.client(f.first.files, { identityLifetimeMs: 4000, requestTimeoutMs: 3500 });
+    const failed = assert.rejects(client.capture({ lease: f.lease, version, roots: f.first.roots, interrupted: false, guard }), { code: 'TRANSFER_UNCERTAIN' });
+    try {
+      if (mode === 'cancel') { await entered.promise; controller.abort(); }
+      await failed;
+      assertFreshCommit(f.requests);
+      const snapshots = await readdir(join(f.first.files.root, f.lease.tenantId, f.lease.threadId));
+      assert.equal(snapshots.filter(name => !name.startsWith('.')).length, 1);
+    } finally { release.resolve(); }
+  });
+});
+
+test('lease revocation during refreshed attestation prevents the commit POST', async t => {
+  const f = await fixture(t); delayBegin(t, f.service);
+  const client = await f.client(f.first.files, { identityLifetimeMs: 4000, requestTimeoutMs: 3500 });
+  const guard = f.guard(), assertActive = guard.assertActive;
+  guard.assertActive = async () => {
+    await assertActive();
+    invariant(f.requests.filter(request => request.path.startsWith('/v1/attestation')).length < 2, 'STALE_LEASE', 'Synthetic lease revoked during refresh.');
+  };
+  await assert.rejects(client.capture({ lease: f.lease, version, roots: f.first.roots, interrupted: false, guard }), { code: 'STALE_LEASE' });
+  assert.equal(f.requests.filter(request => request.path.endsWith('/begin')).length, 1);
+  assert.equal(f.requests.filter(request => request.path.startsWith('/v1/attestation')).length, 2);
+  assert.equal(f.requests.filter(request => request.path.endsWith('/commit')).length, 0);
+  assert.equal(f.backups.length, 0);
 });
 
 test('missing chunks, replayed offsets and altered bytes cannot publish a snapshot', async t => {
