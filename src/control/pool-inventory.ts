@@ -39,6 +39,10 @@ export class SqlitePoolInventory implements PoolInventory {
     return { mode: values.get('mode') as PoolSnapshot['mode'], coverage: JSON.parse(values.get('coverage')!), entries: this.db.prepare('SELECT record FROM pool_entries ORDER BY id').all().map(row => parse(row)!) };
   }
   async snapshot(): Promise<PoolSnapshot> { return this.read(); }
+  /** Synchronous final observation fence on the single control owner. No account IDs leave this read. */
+  accountCoverage(): PoolSnapshot['coverage'] {
+    return JSON.parse(String(this.db.prepare("SELECT value FROM pool_meta WHERE key='coverage'").get()!.value)) as PoolSnapshot['coverage'];
+  }
   async setMode(mode: 'active' | 'draining'): Promise<void> {
     invariant(mode === 'active' || mode === 'draining', 'POOL_MODE', 'Invalid maintenance mode.');
     this.db.prepare('UPDATE pool_meta SET value=? WHERE key=?').run(mode, 'mode');

@@ -158,11 +158,15 @@ export class OperatorPoolService {
 }
 
 /** This handler is mounted only on the trusted TLS listener, never on a worker relay. */
-export function createOperatorHandler(options: { auth: OperatorAuthenticator; pool: OperatorPoolService; assignments?: RequestListener; checkpoints?: RequestListener; effects?: RequestListener; messageReceipt?: RequestListener; reportReceipt?: RequestListener; inference?: RequestListener }): RequestListener {
+export function createOperatorHandler(options: { auth: OperatorAuthenticator; pool: OperatorPoolService; assignments?: RequestListener; checkpoints?: RequestListener; effects?: RequestListener; messageReceipt?: RequestListener; reportReceipt?: RequestListener; inference?: RequestListener; inventory?: RequestListener }): RequestListener {
   return (request, response) => {
     void (async () => {
       options.auth.authenticate(request.headers.authorization);
       const url = new URL(request.url ?? '/', 'https://control.invalid');
+      if (url.pathname === '/v1/operator/pool/refresh') {
+        invariant(options.inventory, 'OPERATOR_UNAVAILABLE', 'Operator inventory refresh is unavailable.', 503);
+        return options.inventory(request, response);
+      }
       if (url.pathname === '/v1/operator/assignments' || url.pathname.startsWith('/v1/operator/assignments/')) {
         invariant(options.assignments, 'OPERATOR_UNAVAILABLE', 'Operator assignment management is unavailable.', 503);
         return options.assignments(request, response);

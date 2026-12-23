@@ -45,6 +45,11 @@ export async function settleControlStartupCleanup(operations: Array<() => Promis
     ]);
   } finally { clearTimeout(timer); }
 }
+/** A rejected deadline is not a lifetime barrier. Keep stores owned until confirmed settlement. */
+export async function closeControlOwnedStorage(settle: () => Promise<unknown>, stores: readonly { close(): void }[]): Promise<void> {
+  await settle();
+  for (const store of stores) store.close();
+}
 export interface ControlStartupFailure extends ControlBootstrapReceipt {
   schema: 'tee-agents/control-startup-failure@1';
   stage: ControlStartupStage;

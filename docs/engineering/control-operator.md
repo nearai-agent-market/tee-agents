@@ -45,3 +45,25 @@ These records are written after provider verification but **before** the final o
 `POST /v1/operator/effects/report-receipt` accepts exactly `{tenantId,threadId,assignmentId,generation,effectId}`. It requires the current approved assignment and active worker lease, and reads only a completed `market_submit_deliverable` result. The response schema is `tee-agents/operator-report-receipt@1`, with the exact request scope, `observedAt`, and `receipt:{recorded:true,assignmentId,submittedMarkdownSha256,submittedAt}`. The digest identifies the exact locally submitted UTF-8 Markdown; the timestamp comes from the successful MCP acknowledgment. Neither field proves upstream stored content or buyer acceptance. See the [Market acknowledgment contract](../../src/market/README.md) for ordinary-job versus A2A limitations.
 
 The bounded asynchronous result read is followed by a synchronous lease, enrollment, binding, epoch, generation, tombstone and completed-effect check immediately before output. Lost or malformed acknowledgments remain unknown; legacy results without receipt fields remain unavailable. This route exposes no report text, artifact paths, payload reference or account data, and cannot reconcile, replay, delete or grant buyer authority. Observe it before suspending the thread; terminal effect metadata has a separate route.
+
+## Account inventory refresh
+
+`POST /v1/operator/pool/refresh` accepts the separate operator credential, no query
+parameters and no body. It requests a read-only account scan through the same gate
+used by the scheduler. Concurrent callers share one scan; the 15-second healthy
+cadence and 60–300-second failure backoff still apply. The action is available while
+draining and never ticks the pool, resumes allocation, provisions or destroys a CVM.
+
+A `200` response is exactly `{ "schema": "tee-agents/operator-inventory@1",
+"complete": true, "observedAt": <milliseconds> }`. `observedAt` is the provider scan's
+start time and must be at most 30 seconds old. Incomplete, stale or unavailable
+coverage returns `503 OPERATOR_INVENTORY_PENDING`; cancellation returns
+`409 OPERATOR_INVENTORY_CANCELLED`. Response cancellation does not release a shared
+scan early. Shutdown waits for its final coverage write before closing SQLite;
+if an outer shutdown deadline rejects first, the caller receives that failure and
+the process retains its storage handles rather than closing them under pending work.
+
+This response is not child ownership or absence evidence. Cleanup must reread the
+normal operator pool snapshot, retain its exact durable child identities and
+independently confirm provider absence before releasing the parent. It must not
+replace a pool snapshot's coverage timestamp with the refresh response time.

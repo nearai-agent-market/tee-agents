@@ -28,6 +28,7 @@ import { createOperatorEffectsHandler } from '../control/operator-effects.ts';
 import { createOperatorMessageReceiptHandler } from '../control/operator-message-receipt.ts';
 import { createOperatorReportReceiptHandler } from '../control/operator-report-receipt.ts';
 import { createOperatorInferenceHandler } from '../control/operator-inference.ts';
+import { createOperatorInventoryHandler } from '../control/operator-inventory.ts';
 import type { GatewayRecords } from './gateway-records.ts';
 import type { DurableMarketRecords } from '../market/adapters.ts';
 import type { PhalaTemplate, ProvisionJournal } from '../providers/phala.ts';
@@ -73,11 +74,18 @@ export function createControlBootstrap(options: ControlBootstrapOptions, atteste
   const idleTimeout = positiveInteger(options.idleTimeoutMs ?? 600_000, 86_400_000);
   const profiles = new Set(options.modelProfiles), locks = new ThreadLocks();
   const lifetime = new AbortController(); let closing = false;
+  const inventory = new ControlInventoryRefresh({ refresh: options.refreshInventory, onError: options.onError,
+    invalidate: async () => {
+      const coverage = options.store.pool.accountCoverage();
+      options.store.pool.observeAccount([], false, Math.max(Date.now(), coverage.observedAt));
+    },
+  });
   let operator: RequestListener | undefined;
   if (options.operator) {
     invariant('drainAndRetireUnused' in options.pool && typeof options.pool.drainAndRetireUnused === 'function', 'OPERATOR_CONFIG', 'Operator management requires an explicit pool retirement adapter.');
     const pool = new OperatorPoolService({ store: options.store, pool: options.pool as Pick<WarmPoolController, 'drainAndRetireUnused' | 'tick'>, journal: options.operator.journal, template: options.operator.template, release: options.release });
     operator = createOperatorHandler({ auth: options.operator.auth, pool, checkpoints: createOperatorCheckpointHandler({ auth: options.operator.auth, store: options.store, files: options.files, signal: lifetime.signal }),
+      inventory: createOperatorInventoryHandler({ auth: options.operator.auth, refresh: () => inventory.requestRefresh(), coverage: () => options.store.pool.accountCoverage(), signal: lifetime.signal }),
       effects: createOperatorEffectsHandler({ auth: options.operator.auth, store: options.store, signal: lifetime.signal }),
       ...(options.operator.messageReceipts === undefined ? {} : { messageReceipt: createOperatorMessageReceiptHandler({ auth: options.operator.auth, store: options.store, records: options.operator.messageReceipts, signal: lifetime.signal }) }),
       ...(options.operator.reportReceipts === undefined ? {} : { reportReceipt: createOperatorReportReceiptHandler({ auth: options.operator.auth, store: options.store, records: options.operator.reportReceipts, signal: lifetime.signal }) }),
@@ -164,12 +172,6 @@ export function createControlBootstrap(options: ControlBootstrapOptions, atteste
     if (closing || pending.has(key)) return;
     const task = operation().catch(options.onError).finally(() => pending.delete(key)); pending.set(key, task);
   };
-  const inventory = new ControlInventoryRefresh({ refresh: options.refreshInventory, onError: options.onError,
-    invalidate: async () => {
-      const snapshot = await store.pool.snapshot();
-      store.pool.observeAccount([], false, Math.max(Date.now(), snapshot.coverage.observedAt));
-    },
-  });
   let tickRunning: Promise<void> | undefined;
   const tick = (): Promise<void> => {
     if (closing) return Promise.resolve();
@@ -210,7 +212,7 @@ export function createControlBootstrap(options: ControlBootstrapOptions, atteste
       closeOperation ??= (async () => {
         closing = true; if (timer) clearInterval(timer); lifetime.abort();
         const stop = async () => {
-          const results = await Promise.allSettled([runner.close(), transfer.close(), options.pool.close(), tickRunning, ...pending.values()]);
+          const results = await Promise.allSettled([runner.close(), transfer.close(), options.pool.close(), inventory.close(), tickRunning, ...pending.values()]);
           const failed = results.find(result => result.status === 'rejected'); if (failed?.status === 'rejected') throw failed.reason;
         };
         if (server.listening) await closeTrustedServer(server, stop); else await stop();

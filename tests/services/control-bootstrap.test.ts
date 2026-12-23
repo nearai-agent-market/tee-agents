@@ -275,3 +275,28 @@ test('inventory outage closes coverage without blocking lease fencing and author
   assert.equal(f.events.filter(value => value === 'pool').length, 11);
   assert.equal(f.errors.length, 1);
 });
+
+test('assembled operator refresh reaches the shared gate while draining without pool lifecycle effects', async t => {
+  const f = await fixture(t, { operator: true }); await f.store.pool.setMode('draining');
+  for (const token of [tenantToken, foreignToken]) assert.equal((await f.request('/v1/operator/pool/refresh', { token })).status, 401);
+  assert.equal(f.events.length, 0);
+  const response = await f.request('/v1/operator/pool/refresh', { token: operatorToken });
+  assert.equal(response.status, 200); assert.equal(response.body.schema, 'tee-agents/operator-inventory@1'); assert.equal(response.body.complete, true);
+  assert.deepEqual(f.events, ['inventory']); assert.equal((await f.store.pool.snapshot()).mode, 'draining'); assert.deepEqual(f.destroyed, []);
+  assert.equal((await f.request('/v1/operator/pool/refresh', { token: operatorToken })).status, 200);
+  assert.deepEqual(f.events, ['inventory']);
+});
+
+test('service shutdown retains ownership of a shared operator and scheduler inventory scan until settlement', async t => {
+  let finish!: () => void, began!: () => void;
+  const blocked = new Promise<void>(resolve => { finish = resolve; }), started = new Promise<void>(resolve => { began = resolve; });
+  const f = await fixture(t, { operator: true, beforeInventory: () => { began(); return blocked; } });
+  const refresh = f.request('/v1/operator/pool/refresh', { token: operatorToken });
+  await started;
+  assert.deepEqual(f.events, ['inventory']); const scheduler = f.control.tick(); await new Promise<void>(resolve => setImmediate(resolve));
+  assert.deepEqual(f.events, ['inventory']);
+  let closed = false; const closing = f.control.close().then(() => { closed = true; });
+  assert.equal((await refresh).status, 409); await new Promise<void>(resolve => setImmediate(resolve)); assert.equal(closed, false);
+  finish(); await Promise.all([closing, scheduler]); assert.equal(closed, true);
+  assert.deepEqual(f.events, ['inventory', 'pool-close']); assert.deepEqual(f.destroyed, []);
+});

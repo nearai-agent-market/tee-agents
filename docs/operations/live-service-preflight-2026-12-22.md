@@ -3,7 +3,22 @@
 These are separate, bounded interoperability checks. They do not establish an
 end-to-end agent session, session recovery or 50-session readiness.
 
-## Latest follow-up: 2026-12-23
+## Latest session test, 2026-12-23
+The `4a852c1` deployment passed verified controller health at 02:51 UTC and
+accepted two overlapping public-fixture turns on separate verified workers at
+02:58:50 and 02:58:51 UTC. Both reached checkpointing, then failed with
+`capture/TRANSFER_UNCERTAIN`. Neither recorded a turn or inference failure,
+but no checkpoint committed and no assistant output or file observations were
+captured. This is a failed session/recovery test, not successful live acceptance.
+
+All four dependencies were confirmed stopped at 03:05 UTC with 80 GB of disks
+retained. The unused spare was independently confirmed absent, and the exact
+paired cleanup timers were suspended. No uncertain turn or transfer was retried.
+Including previous failed runs, 18 stopped CVMs retain 360 GB of potentially
+billable disks. See [production readiness](production-readiness.md) for the
+remaining implementation and acceptance gates.
+
+## Earlier follow-up: 2026-12-23
 
 After the failed cloud test below, commits `cc7f3df` and `2e5f817` added a bounded
 checkpoint queue and separate finite gateway/turn failure records. All 840 tests
@@ -78,6 +93,13 @@ using unchanged production options passed in 7.889 seconds. It made zero
 completion requests and released no output. All 912 local tests, type checking
 and build pass for the optional approval implementation. Cloud execution and
 recovery remain unproven for this change.
+
+A subsequent local OpenCode run using that public-test policy completed in
+66.415 seconds with four verified provider responses, 19,188 total tokens and
+1,733 completion tokens. Independent offline checks confirmed all three
+requested file writes and read-backs, the verdict and the final-answer markers. Quiescence, gateway settlement and owned-resource
+cleanup were confirmed. The agent runtime was local and unattested; this is
+provider interoperability evidence, not cloud recovery or 50-session acceptance.
 
 ### Earlier 00:38 UTC test
 

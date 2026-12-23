@@ -33,7 +33,7 @@ import { assertWorkerTurnRpcBudget } from '../worker/turn-budget.ts';
 import { admitGatewayCapability, assertGatewayLeaseActive } from './gateway-authorization.ts';
 import { validateControlBootstrapReceipt, type ControlBootstrapReceipt } from './control-health.ts';
 import { createControlWorkerDiscovery } from './control-discovery.ts';
-import { ControlStartupProgress, settleControlStartupCleanup } from './control-startup-state.ts';
+import { ControlStartupProgress, settleControlStartupCleanup, closeControlOwnedStorage } from './control-startup-state.ts';
 
 const onError = (error: unknown) => { process.stderr.write(`Control service: ${publicError(error).code}\n`); };
 async function secret(path: string): Promise<string> {
@@ -201,8 +201,7 @@ export async function startControl(configPath: string, receipt?: ControlBootstra
       close(): Promise<void> {
         closing ??= (async () => {
           lifetime.abort(); inferenceService.gateway.close();
-          try { await running.close(); await inferenceService.gateway.whenRequestsSettled(); }
-          finally { durable.close(); store.close(); }
+          await closeControlOwnedStorage(async () => { await running.close(); await inferenceService.gateway.whenRequestsSettled(); }, [durable, store]);
         })(); return closing;
       },
     };
@@ -211,14 +210,17 @@ export async function startControl(configPath: string, receipt?: ControlBootstra
     // qualify this process for a replacement diagnostic listener.
     lifetime.abort(); let settled = true;
     try { inference?.gateway.close(); } catch { settled = false; }
-    const cleanup = await settleControlStartupCleanup([
-      () => service?.close(), () => pool?.close(), () => inference?.gateway.whenRequestsSettled(),
-    ], config.shutdownTimeoutMs);
-    if (cleanup === 'timeout') throw error;
-    settled &&= cleanup === 'complete';
-    try { records?.close(); } catch { settled = false; }
-    try { store.close(); } catch { settled = false; }
-    if (settled) progress.cleanupConfirmed();
+    try {
+      await closeControlOwnedStorage(async () => {
+        const cleanup = await settleControlStartupCleanup([
+          () => service?.close(), () => pool?.close(), () => inference?.gateway.whenRequestsSettled(),
+        ], config.shutdownTimeoutMs);
+        // A rejection can itself be an internal HTTP deadline while a scan still
+        // owns SQLite. Neither that case nor a timeout permits closing storage.
+        if (!settled || cleanup !== 'complete') throw error;
+      }, [...(records ? [records] : []), store]);
+      progress.cleanupConfirmed();
+    } catch { /* Preserve the original failure and retain uncertain storage ownership. */ }
     throw error;
   }
 }

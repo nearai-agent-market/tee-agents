@@ -1,5 +1,14 @@
 # Production readiness gates
 
+Latest result, 2026-12-23: the `4a852c1` cloud deployment admitted two overlapping
+sessions on separate verified Phala workers. Both reached checkpointing without a
+recorded turn or inference failure, then failed with `capture/TRANSFER_UNCERTAIN`.
+Neither checkpoint committed, and the captured history contains no assistant
+output or file evidence. Live continuation and 50-session readiness remain unproven.
+All four dependencies from this test are confirmed stopped, with 80 GB of disks
+retained; the unused spare is independently confirmed absent. Including earlier
+failed tests, 18 stopped CVMs retain 360 GB of potentially billable disks.
+
 This is a preproduction implementation, not a deployed confidential hosting service. `src/services/control-main.ts` and `src/services/worker-env.ts` assemble the trusted services with explicit release and storage configuration; the separate `src/control/server.ts` development entry point requires local mode. Local tests, real OpenCode/Chromium execution against synthetic services, simulated attestation, and unit benchmark fixtures establish functional behavior only. They do not establish confidential deployment, production durability, latency targets or 50-session acceptance.
 
 A [one-worker live startup preflight](live-worker-preflight-2026-12-22.md) passed on
@@ -98,8 +107,8 @@ parent RPC headroom when explicitly configured. All 879 tests pass with zero
 skips, together with type checking and build. The assembled local two-session
 and fresh-worker continuation test also passes, using real OpenCode, TLS/mTLS
 and restic with synthetic inference, attestation and cloud provisioning. These
-changes have not been deployed and do not establish the cause of the failed
-cloud run or successful live recovery.
+changes were included in the later `4a852c1` cloud deployment. They do not
+establish the cause of the earlier failed run or successful live recovery.
 
 The subsequent Market report-receipt change passes all 906 local tests with
 zero skips, type checking and build, including an independent 36-test review.
@@ -132,7 +141,35 @@ rejection when omitted; the change passes all 912 local tests with zero skips,
 type checking and build, plus independent focused review. The official SDK's
 verification-only call using that policy passed in 7.889 seconds with zero
 completion requests. This establishes current attestation/provenance compatibility
-for the public diagnostic, not an agent turn, private-data approval or live recovery.
+for the public diagnostic, not an agent turn, private-data approval or live recovery. A subsequent
+local OpenCode turn using this policy completed in 66.415 seconds with four
+verified responses, 19,188 total tokens and 1,733 completion tokens. Independent offline checks confirmed all three
+requested file writes and read-backs, the verdict and the final-answer markers. Quiescence,
+gateway settlement and owned-resource cleanup were confirmed. That local agent
+runtime was unattested, so the result does not establish cloud recovery or
+50-session acceptance.
+
+The subsequent `4a852c1` cloud controller passed verified health at 02:51 UTC.
+Two distinct workers accepted overlapping turns at 02:58:50 and 02:58:51 UTC.
+Both advanced to `awaiting_checkpoint`, then became interrupted. Their first
+recorded failures are `capture/TRANSFER_UNCERTAIN`; neither has a recorded
+turn or inference failure. This does not independently establish correct agent
+output: the captured history exposes only message identifiers, timestamps and
+status, and no checkpoint file observations were produced.
+
+The transfer error currently omits which request failed and its transport cause.
+The deployed storage connection uses a 30-second request limit, while controller
+backup work has a 300-second deadline including its queue. This is a possible
+failure mechanism, not a proven cause for either request. No uncertain transfer
+or agent turn was retried. At 03:05 UTC all four dependencies were independently
+confirmed stopped with their disks retained; the exact paired cleanup timers
+were suspended under the preservation record.
+
+The separate operator inventory-refresh and shutdown-ownership changes pass
+924 local tests with zero skips, type checking and build, including independent
+review of actual HTTPS shutdown and delayed SQLite writes. Inventory refresh
+shares the existing observer, cadence and backoff while draining; failed shutdown
+retains database ownership. These changes were not in the live test images.
 
 An independent local OpenCode/NEAR diagnostic received four HTTP 200 SSE
 responses, all rejected before receipt verification. A separate public format
