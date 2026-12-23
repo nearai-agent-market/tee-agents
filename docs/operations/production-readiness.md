@@ -28,7 +28,7 @@ This is a preproduction implementation, not a deployed confidential hosting serv
 
 ## Current verification
 
-- **Local:** 1,002 tests pass with zero skips, plus type checking and build. The assembled integration now completes 11 concurrent OpenCode sessions and restores conversation and files on a fresh worker using real TLS and restic. The previous default remains two sessions. Cloud provisioning, attestation and inference in that integration are synthetic.
+- **Local:** 1,009 tests pass with zero skips, plus type checking and build. The assembled integration now completes 11 concurrent OpenCode sessions and restores conversation and files on a fresh worker using real TLS and restic. The previous default remains two sessions. Cloud provisioning, attestation and inference in that integration are synthetic.
 - **Hosted CI:** both `verify` and `runtime` passed for commit `12f2d30ea07f9db83c3505a7c385fcf1be9bbcd9` in [GitHub Actions run 51311181079](https://github.com/nearai-agent-market/tee-agents/actions/runs/51311181079). The checks cover the tested code and local runtime fixtures; they do not establish live TEE or session acceptance.
 - **Operational drivers:** 215 offline tests pass with zero skips across the two-session Market parent, immutable launch assembly, backup dependency, native lifecycle and read-only outcome components. Independent review and strict type checking pass. These checks make no real Market mutation or cloud provisioning call.
 - **Live components:** verified Phala worker/control startup, public NEAR confidential inference, an operational cloud S3 backup/restore check, and authenticated Market MCP discovery have passed separately.

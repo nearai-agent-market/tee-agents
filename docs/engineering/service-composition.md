@@ -52,3 +52,22 @@ node tests/services/platform.integration.ts sha256:YOUR_LOCAL_RUNTIME_IMAGE_ID
 Appending `--sessions=11` runs the current simulation with 12 disposable workers, 11 upload slots and three backup slots. All 11 admitted turns must overlap and complete before one fresh-worker continuation. This mode has passed locally; the same synthetic-service limitations apply.
 
 The script removes its own containers, networks and test certificates and saves sanitized evidence beneath the ignored `.research/` directory. Phala bootstrap, TLS issuance, encrypted environment updates and real inference remain separate live checks.
+
+## Worker startup diagnostics
+
+After sealed configuration and local TLS identity validation, the worker exposes
+`tee-agents/worker-startup@1` on `GET /v1/health` with HTTP 503. It reports only
+the bound worker/bootstrap/instance/image identity, sealed environment digest,
+one fixed startup stage and an allowlisted error code. Runtime image loading,
+network denial probes and service/browser initialization remain mandatory.
+Observers must verify the TLS/TEE channel and exact bootstrap receipt before
+using this status. It never constitutes readiness or evidence of an unassigned
+worker; existing pool admission still requires verified `worker-health@1` and
+HTTP 200 with all readiness and assignment checks.
+
+The diagnostic listener has no RPC routes and closes before the normal worker
+listener takes over. A startup failure keeps only the diagnostic listener,
+without automatically retrying initialization. The deployment owner retains
+responsibility for bounded cleanup. Failures before TLS identity issuance cannot
+be observed through this endpoint. Raw command output and error messages are
+never included.

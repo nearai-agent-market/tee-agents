@@ -8,6 +8,7 @@ import { createWorkerBootstrap, type WorkerBootstrapOptions } from './worker-boo
 import { runBoundedCommand } from '../worker/processes.ts';
 import { verifyGuestNetworkBoundary } from '../worker/network-preflight.ts';
 import { issueLocalServiceIdentity } from './identity.ts';
+import { startWorkerWithDiagnostics } from './worker-startup.ts';
 import { validateWorkerBootstrapConfiguration, workerEnvironmentDigest } from './worker-config.ts';
 
 // Called only by the measured dedicated-CVM entrypoint after firewall setup.
@@ -35,9 +36,6 @@ try {
     invariant(connection && typeof connection === 'object' && !Object.hasOwn(connection,'clientIdentity') && !Object.hasOwn(connection,'signal'), 'BOOTSTRAP_CONFIG', 'Upstream identities belong to the supervisor.');
     connections[kind] = {...connection,ca:connection.ca ?? identity.ca};
   }
-  const pulled = await runBoundedCommand('docker',['--host=unix:///var/run/docker.sock','pull',raw.image],300_000);
-  invariant(pulled.code === 0,'RUNTIME_IMAGE','Cannot preload the approved runtime image.',503);
-  await verifyGuestNetworkBoundary(raw.image);
   const options: WorkerBootstrapOptions = {
     workerId:raw.workerId as string,bootstrapId,environmentDigest,expectedInstanceId:instanceId,imageDigest:raw.imageDigest as string,image:raw.image,
     network:'tee-runtime',identity:identity.identity,certificatePath:identity.certificatePath,dstackEndpoint:raw.dstackEndpoint,
@@ -48,10 +46,22 @@ try {
   };
   // Public identity metadata only; no key, prompt, source or capability is logged.
   await writeFile(join(base,'bootstrap-status.json'),JSON.stringify({bootstrapId,instanceId,workerId:raw.workerId,hostname:identity.hostname}),{mode:0o600});
-  const worker = await createWorkerBootstrap(options);
-  await new Promise<void>((resolve,reject)=>{worker.server.once('error',reject);worker.server.listen(port,'0.0.0.0',()=>{worker.server.removeListener('error',reject);resolve();});});
-  process.stdout.write('Sealed worker bootstrap ready.\n');
+  const lifetime = new AbortController();
+  const abort = () => lifetime.abort();
+  process.once('SIGINT', abort); process.once('SIGTERM', abort);
+  const worker = await startWorkerWithDiagnostics({
+    receipt: { workerId: raw.workerId, bootstrapId, environmentDigest, instanceId, imageDigest: raw.imageDigest },
+    identity: identity.identity, certificatePath: identity.certificatePath, dstackEndpoint: raw.dstackEndpoint, port, signal: lifetime.signal,
+    pullImage: async () => {
+      const pulled = await runBoundedCommand('docker', ['--host=unix:///var/run/docker.sock', 'pull', raw.image], 300_000);
+      invariant(pulled.code === 0, 'RUNTIME_IMAGE', 'Cannot preload the approved runtime image.', 503);
+    },
+    checkNetwork: () => verifyGuestNetworkBoundary(raw.image), createWorker: () => createWorkerBootstrap(options),
+  });
+  if (worker.ready) process.stdout.write('Sealed worker bootstrap ready.\n');
+  else process.exitCode = 1;
   let closing = false;
   const stop = () => {if(closing)return;closing=true;void worker.close().catch(error=>{process.stderr.write(`Worker shutdown: ${publicError(error).code}\n`);process.exitCode=1;});};
   process.once('SIGINT',stop);process.once('SIGTERM',stop);
+  if (lifetime.signal.aborted) stop();
 } catch(error) {process.stderr.write(`Worker bootstrap: ${publicError(error).code}\n`);process.exitCode=1;}
