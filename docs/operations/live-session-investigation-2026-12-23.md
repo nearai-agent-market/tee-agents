@@ -29,7 +29,7 @@ control shutdown remained uncertain; a separately journaled graceful shutdown
 was accepted after fresh ownership, idle-state and zero-active-work checks.
 Neither request permits restarting or deleting the retained resources.
 
-The latest local cross-service integration passed two parallel OpenCode sessions,
+At that stage, local cross-service integration passed two parallel OpenCode sessions,
 fresh-worker continuation and real restic backup/restore with a single backup
 slot. Its cloud provider, attestation and inference remain synthetic. Commit
 `2e5f817` passed 840 tests with zero skips, type checking, build and the publication
@@ -86,7 +86,7 @@ then recorded `capture/TRANSFER_UNCERTAIN`; no committed checkpoint or recovery
 was observed. The underlying SDK failure remains unidentified. The four owned
 dependencies were confirmed stopped at 01:35 UTC, retaining another 80 GB; the
 unused spare was confirmed absent and exact cleanup watchdogs were suspended.
-All fourteen retained CVMs are stopped, with 280 GB of disks still retained and
+At that point all fourteen retained CVMs were stopped, with 280 GB of disks retained and
 potentially billable. No failed turn was replayed. This does not satisfy live
 agent completion, recovery or 50-session acceptance.
 
@@ -94,14 +94,14 @@ Subsequent local changes retain finite SDK fetch failure codes, expose bounded
 operator-only thread receipt totals, and refresh a checkpoint channel before a
 POST when its remaining identity lifetime cannot cover the request window.
 An optional trusted turn timeout preserves the existing default and requires
-parent RPC headroom when explicitly configured. All 879 tests pass with zero
+parent RPC headroom when explicitly configured. At that revision, all 879 tests passed with zero
 skips, together with type checking and build. The assembled local two-session
-and fresh-worker continuation test also passes, using real OpenCode, TLS/mTLS
+and fresh-worker continuation test also passed, using real OpenCode, TLS/mTLS
 and restic with synthetic inference, attestation and cloud provisioning. These
 changes were included in the later `4a852c1` cloud deployment. They do not
 establish the cause of the earlier failed run or successful live recovery.
 
-The subsequent Market report-receipt change passes all 906 local tests with
+The subsequent Market report-receipt change passed all 906 local tests with
 zero skips, type checking and build, including an independent 36-test review.
 It retains the exact submitted Markdown digest and acknowledged timestamp,
 and exposes them through a scoped operator route with a final active-lease
@@ -123,7 +123,7 @@ hardware, TLS and GPU checks: the gateway and both model base configurations
 still match their existing pins, but both models report a newer dynamic Compose
 commit, file digest and selected service set, followed by an `nginx` restart.
 Both differences reject the old policy. The newer proxy image's official build
-provenance also verified. These observations identify the current mismatch,
+provenance also verified. These observations identify the mismatch at that time,
 not retrospective proof of the earlier cloud failure or production approval.
 
 A separate public-test policy now pins that exact new configuration/build and
@@ -148,9 +148,9 @@ turn or inference failure. This does not independently establish correct agent
 output: the captured history exposes only message identifiers, timestamps and
 status, and no checkpoint file observations were produced.
 
-The transfer error currently omits which request failed and its transport cause.
-The deployed storage connection uses a 30-second request limit, while controller
-backup work has a 300-second deadline including its queue. This is a possible
+In that deployment, the transfer error omitted which request failed and its transport cause.
+Its storage connection used a 30-second request limit, while controller
+backup work had a 300-second deadline including its queue. This is a possible
 failure mechanism, not a proven cause for either request. No uncertain transfer
 or agent turn was retried. At 03:05 UTC all four dependencies were independently
 confirmed stopped with their disks retained; the exact paired cleanup timers
@@ -164,11 +164,11 @@ server later completes its backup. Legacy records receive no inferred cause.
 At that revision, all 933 local tests passed with zero skips, together with type checking and build;
 this does not retrospectively identify the failed cloud requests.
 
-The separate operator inventory-refresh and shutdown-ownership changes pass
+The separate operator inventory-refresh and shutdown-ownership changes passed
 924 local tests with zero skips, type checking and build, including independent
 review of actual HTTPS shutdown and delayed SQLite writes. Inventory refresh
 shares the existing observer, cadence and backoff while draining; failed shutdown
-retains database ownership. These changes were not in the live test images.
+retains database ownership. These changes were not in that two-worker live test's images.
 
 An independent local OpenCode/NEAR diagnostic received four HTTP 200 SSE
 responses, all rejected before receipt verification. A separate public format
@@ -218,3 +218,25 @@ or benchmark acceptance. Completion and backup deadlines were unchanged.
 The successful run exited zero; separate post-run checks confirmed all twelve owned
 containers and networks absent and all eleven threads deleted. The complete local
 suite passes 1,002 tests with zero skips, with type checking and build also passing.
+
+## Eleven-session live attempt: failed before admission
+
+The subsequent public-fixture attempt `452dcb27` used the audited and published
+`9c99a2d` service images, including the eleven-upload capacity setting and finite
+checkpoint-transfer diagnostics. It failed before admitting any session: the
+driver treated transient `coverage.complete: false` during an inventory refresh
+as terminal `FUNCTIONAL_POOL`, rather than waiting within the original deadline
+for complete coverage. This identifies a driver readiness-handling defect; it
+does not establish an agent, inference or checkpoint-transfer failure in this run.
+
+Zero sessions, messages or checkpoints were created. All fourteen resources from
+this attempt are confirmed absent. Control cleanup completed after a refreshed
+exact absence check for the twelve unused children; the paired backup was then
+cancelled and its cleanup completed. Both cleanup ledgers are terminal. The earlier
+18 stopped CVMs still retain 360 GB of potentially billable disks.
+
+The local eleven-session simulation remains a pass with the evidence limits above.
+This live attempt provides no concurrency, agent-output, checkpoint or recovery
+acceptance. The original fifty-session check remains deferred. Public source
+publication is also pending: GitHub accepted an empty signed baseline on `main`,
+but publication of the full code has not yet been confirmed.

@@ -5,14 +5,13 @@ fresh-worker recovery**, with no endurance run. The original 50-session check is
 deferred. The v3 benchmark profile identifies the reduced target explicitly;
 existing v2 manifests and results remain fixed at 50. Neither live check has passed.
 
-Latest cloud result, 2026-12-23: the `4a852c1` cloud deployment admitted two overlapping
-sessions on separate verified Phala workers. Both reached checkpointing without a
-recorded turn or inference failure, then failed with `capture/TRANSFER_UNCERTAIN`.
-Neither checkpoint committed, and the captured history contains no assistant
-output or file evidence. Live continuation and 11-session readiness remain unproven.
-All four dependencies from this test are confirmed stopped, with 80 GB of disks
-retained; the unused spare is independently confirmed absent. Including earlier
-failed tests, 18 stopped CVMs retain 360 GB of potentially billable disks.
+Latest cloud result, 2026-12-23: the eleven-session attempt `452dcb27` using
+`9c99a2d` failed before admission. The driver treated transient incomplete pool
+coverage during inventory refresh as a terminal `FUNCTIONAL_POOL` failure.
+Zero sessions, messages or checkpoints were created. All fourteen resources from
+this attempt are confirmed absent: twelve unused children, control and backup.
+Earlier failed tests retain 18 stopped CVMs and 360 GB of potentially
+billable disks. Live continuation and 11-session readiness remain unproven.
 
 This is a preproduction implementation, not a deployed confidential hosting service. `src/services/control-main.ts` and `src/services/worker-env.ts` assemble the trusted services with explicit release and storage configuration; the separate `src/control/server.ts` development entry point requires local mode. Local tests, real OpenCode/Chromium execution against synthetic services, simulated attestation, and unit benchmark fixtures establish functional behavior only. They do not establish confidential deployment, production durability, latency targets or live acceptance for either target.
 
@@ -21,8 +20,8 @@ This is a preproduction implementation, not a deployed confidential hosting serv
 - **Local:** 1,002 tests pass with zero skips, plus type checking and build. The assembled integration now completes 11 concurrent OpenCode sessions and restores conversation and files on a fresh worker using real TLS and restic. The previous default remains two sessions. Cloud provisioning, attestation and inference in that integration are synthetic.
 - **Operational drivers:** 215 offline tests pass with zero skips across the two-session Market parent, immutable launch assembly, backup dependency, native lifecycle and read-only outcome components. Independent review and strict type checking pass. These checks make no real Market mutation or cloud provisioning call.
 - **Live components:** verified Phala worker/control startup, public NEAR confidential inference, an operational cloud S3 backup/restore check, and authenticated Market MCP discovery have passed separately.
-- **Live sessions:** the latest two-worker test failed during checkpoint transfer. No cloud session recovery or 11-session readiness has passed; 50 is deferred. New transfer diagnostics identify the operation and bounded failure cause in local regressions; they have not yet been deployed.
-- **Resources:** all 18 retained CVMs are stopped. Their 360 GB of disks remain potentially billable and do not establish recoverable checkpoints. Failed or uncertain work is not replayed.
+- **Live sessions:** the latest eleven-session attempt failed before admission because of the pool-coverage handling above. The earlier two-worker test failed during checkpoint transfer. Transfer diagnostics were included in the latest images, but no checkpoint operation ran. No cloud session recovery or 11-session readiness has passed; 50 is deferred.
+- **Resources:** all fourteen resources from the latest attempt are confirmed absent. The 18 retained CVMs from earlier attempts are stopped, with 360 GB of potentially billable disks. Retained disks do not establish recoverable checkpoints. Failed or uncertain work is not replayed.
 
 The [session investigation](live-session-investigation-2026-12-23.md) records the failed tests, fixes and evidence limits. See also the [component checks](live-service-preflight-2026-12-22.md) and [worker startup check](live-worker-preflight-2026-12-22.md).
 
@@ -30,11 +29,11 @@ The [session investigation](live-session-investigation-2026-12-23.md) records th
 
 | Dependency | Current state | Required next result |
 | --- | --- | --- |
-| Current service images | Both diagnostic images were successfully published and their remote manifests/configurations independently verified after two earlier upload timeouts. The subsequent eleven-upload capacity fix requires a fresh build. | Build, audit and publish both images from the final reviewed commit, then verify their immutable remote digests before starting compute. |
-| Eleven-session parallelism and recovery | Live checkpoint transfer remains unresolved. | A short fresh test with the new diagnostics and consistent request/backup deadlines; 11 concurrent sessions, successful committed checkpoints and one continuation on a different worker. Public-fixture lifecycle evidence alone does not establish Red Timmy report quality or live benchmark acceptance. |
+| Current service images | Control and supervisor images from `9c99a2d`, including the eleven-upload capacity fix and transfer diagnostics, are built, independently audited and published. Verified immutable digests were used for the latest attempt. | Retain exact image/configuration pins for subsequent checks. Temporary registry publication does not resolve the public source release or production registry requirements. |
+| Eleven-session parallelism and recovery | The latest attempt failed before admission on transient pool coverage; its owned-resource cleanup is complete. The earlier live checkpoint-transfer failure remains unresolved. | Correct and test the driver's transient-coverage handling, then run a fresh short test: 11 concurrent sessions, committed checkpoints and one continuation on a different worker. Public-fixture lifecycle evidence alone does not establish Red Timmy report quality or live benchmark acceptance. |
 | Market pilot | The local two-session driver now connects immutable launch inputs, the native lifecycle, read-only MCP outcome checks and cleanup retention. It has offline coverage only. The available worker credential does not advertise buyer assignment-creation tools. | Obtain two authorized self-hire assignments and validate the assembled driver against real report/message outcomes through MCP. |
-| Current test capacity | The latest complete account observation has 15 remaining running-CVM slots, 28 vCPUs and 56 GiB of RAM. Eleven workers, one recovery spare, control and backup require 14 medium CVMs, 28 vCPUs and 56 GiB. | Recheck capacity before provisioning and enforce the total budget. The reduced topology fits this observation with no spare CPU/RAM capacity; it is not a reservation. The original 50-session capacity gate is deferred. |
-| Public source release | The public repository is empty; organization rules require verified signed commits, and the configured identity has no approved signing path. | Establish a permitted signed initial commit/signing identity, then run the shipping workflow and publication scan. Do not weaken organization rules. |
+| Current test capacity | The pre-run account observation had 15 remaining running-CVM slots, 28 vCPUs and 56 GiB of RAM. Eleven workers, one recovery spare, control and backup require 14 medium CVMs, 28 vCPUs and 56 GiB. | Recheck capacity before provisioning and enforce the total budget. The topology fit that observation with no spare CPU/RAM capacity. It is not a current availability claim or reservation; the original 50-session capacity gate is deferred. |
+| Public source release | Full source publication remains pending. GitHub accepted an empty signed baseline on `main`; the full code has not yet been confirmed published. Organization rules still require verified signed commits on every branch. | Complete the signing, shipping and publication-scan workflow, then verify the published source. Preserve existing audit references and do not weaken organization rules. |
 | Private customer data | The current NEAR deployment policy is approved only for public diagnostics. | Approve the complete inference serving trust scope and the remaining production boundaries below. |
 
 ## Implemented code and remaining composition
