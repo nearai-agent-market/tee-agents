@@ -68,13 +68,13 @@ export class SqlitePoolInventory implements PoolInventory {
     });
   }
   async reserveWorker(input: ReserveWorkerInput): Promise<PoolEntry | undefined> {
-    identifier(input.id); identifier(input.requestId); identifier(input.releaseId); positiveInteger(input.maxLive, 1000); positiveInteger(input.maxInventoryAgeMs); positiveInteger(input.maxProvisioning, 1000);
-    invariant(Number.isSafeInteger(input.desiredPipeline) && input.desiredPipeline >= 0 && input.desiredPipeline <= input.maxLive && Number.isSafeInteger(input.now), 'POOL_CONFIG', 'Invalid pool reservation.');
+    identifier(input.id); identifier(input.requestId); identifier(input.releaseId); positiveInteger(input.maxLive, 1000); positiveInteger(input.maxWorkers ?? input.maxLive, 1000); positiveInteger(input.maxInventoryAgeMs); positiveInteger(input.maxProvisioning, 1000);
+    invariant(Number.isSafeInteger(input.desiredPipeline) && input.desiredPipeline >= 0 && input.desiredPipeline <= (input.maxWorkers ?? input.maxLive) && (input.maxWorkers ?? input.maxLive) <= input.maxLive && Number.isSafeInteger(input.now), 'POOL_CONFIG', 'Invalid pool reservation.');
     return this.tx(() => {
       const snapshot = this.read(); const age = input.now - snapshot.coverage.observedAt;
       if (snapshot.mode !== 'active' || !snapshot.coverage.complete || age < 0 || age > input.maxInventoryAgeMs) return undefined;
       invariant(!snapshot.entries.some(e => e.id === input.id || e.requestId === input.requestId), 'POOL_INTENT_EXISTS', 'Provision intent identities cannot be reused.');
-      if (snapshot.entries.filter(e => e.state !== 'destroyed').length >= input.maxLive || snapshot.entries.filter(e => e.state === 'provisioning').length >= input.maxProvisioning || snapshot.entries.filter(e => inWorkerPipeline(e, input.releaseId)).length >= input.desiredPipeline) return undefined;
+      if (snapshot.entries.filter(e => e.state !== 'destroyed' && e.role === 'worker').length >= (input.maxWorkers ?? input.maxLive) || snapshot.entries.filter(e => e.state !== 'destroyed').length >= input.maxLive || snapshot.entries.filter(e => e.state === 'provisioning').length >= input.maxProvisioning || snapshot.entries.filter(e => inWorkerPipeline(e, input.releaseId)).length >= input.desiredPipeline) return undefined;
       const entry: PoolEntry = { id: input.id, requestId: input.requestId, role: 'worker', releaseId: input.releaseId, state: 'provisioning', revision: 0, everAssigned: false, attempts: { provision: 0, readiness: 0, destroy: 0 }, nextAttemptAt: input.now };
       save(this.db, entry); return entry;
     });
@@ -126,7 +126,10 @@ export class SqlitePoolInventory implements PoolInventory {
     invariant(Number.isSafeInteger(revision) && revision >= 0, 'POOL_REVISION', 'Invalid pool revision.');
     return this.tx(() => {
       const current = parse(this.db.prepare('SELECT record FROM pool_entries WHERE id=?').get(id));
-      if (!current || current.revision !== revision || this.read().mode !== 'draining') return undefined;
+      if (!current || current.revision !== revision) return undefined;
+      const expires = current.ready?.certificateExpiresAt;
+      const expiring = typeof expires === 'number' && Number.isFinite(expires) && expires <= this.clock.now() + 6 * 3_600_000;
+      if (this.read().mode !== 'draining' && !expiring) return undefined;
       // Unknown creation outcomes and quarantine require separate reconciliation, never guessed cleanup.
       if (current.role !== 'worker' || current.releaseId !== releaseId || current.everAssigned || !current.workerId || !['booting', 'ready'].includes(current.state)) return undefined;
       const worker = this.db.prepare('SELECT spent,status,mode FROM workers WHERE id=?').get(current.workerId);

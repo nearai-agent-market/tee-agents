@@ -10,6 +10,7 @@ import { readPrivateJson } from './config-file.ts';
 import { prepareControlDirectories } from './control-config.ts';
 import { startControl } from './control-startup.ts';
 import { issueLocalServiceIdentity, type LocalServiceIdentity } from './identity.ts';
+import { renewControlIdentity } from './identity-renewal.ts';
 import { CONTROL_PUBLIC_PORT, CONTROL_STATE_PATH, controlConfiguration, decodeControlEnvironment } from './control-env-config.ts';
 import { validateControlBootstrapReceipt, type ControlBootstrapReceipt } from './control-health.ts';
 import { createControlDiagnosticService } from './control-diagnostic.ts';
@@ -23,11 +24,12 @@ export interface SealedControlDependencies {
   issueIdentity: typeof issueLocalServiceIdentity;
   start: typeof startControl;
   diagnostic: typeof createControlDiagnosticService;
+  renewIdentity?: typeof renewControlIdentity;
 }
 const actual: SealedControlDependencies = {
   prepareDirectories: prepareControlDirectories,
   info: () => new DstackClient('/var/run/dstack.sock', { timeoutMs: 10_000 }).info(),
-  issueIdentity: issueLocalServiceIdentity, start: startControl, diagnostic: createControlDiagnosticService,
+  issueIdentity: issueLocalServiceIdentity, start: startControl, diagnostic: createControlDiagnosticService, renewIdentity: renewControlIdentity,
 };
 // A rejected shutdown leaves ownership uncertain. Retain the descriptor until
 // process exit rather than allowing GC or a new supervisor to release the fence.
@@ -112,10 +114,14 @@ export async function startSealedControl(environment: NodeJS.ProcessEnv, trusted
   let previousFailure: Readonly<ControlStartupFailure> | undefined;
   let failureReadCompleted = false;
   const own = (service: Awaited<ReturnType<typeof startControl>>, mode: 'serving' | 'diagnostic') => {
+    const renewal = trusted.renewIdentity?.({ server: service.server, initial: identity!,
+      issue: () => trusted.issueIdentity({ directory: join(root, 'tls'), dstackEndpoint: '/var/run/dstack.sock', hostname: identity!.hostname, rootSpkiSha256: value.tlsRootSpkiSha256 }),
+      onError: () => { process.stderr.write('Control service: IDENTITY_RENEWAL_FAILED\n'); },
+    });
     let closing: Promise<void> | undefined;
     return { server: service.server, shutdownTimeoutMs: service.shutdownTimeoutMs, bootstrapId: received.bootstrapId, environmentDigest: received.environmentDigest, instanceId: bootstrapReceipt!.instanceId, mode,
       close(): Promise<void> {
-        closing ??= service.close().then(() => lock.close(), error => { uncertainOwners.add(lock); throw error; });
+        closing ??= (async () => { await renewal?.close(); await service.close(); })().then(() => lock.close(), error => { uncertainOwners.add(lock); throw error; });
         return closing;
       },
     };

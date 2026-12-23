@@ -44,7 +44,7 @@ export class TestInventory implements PoolInventory {
     try {
       const current = this.#read();
       const age = input.now - current.coverage.observedAt;
-      const eligible = current.mode === 'active' && current.coverage.complete && age >= 0 && age <= input.maxInventoryAgeMs && liveEntries(current).length < input.maxLive && current.entries.filter(row => row.state === 'provisioning').length < input.maxProvisioning && current.entries.filter(row => inWorkerPipeline(row, input.releaseId)).length < input.desiredPipeline;
+      const eligible = current.mode === 'active' && current.coverage.complete && age >= 0 && age <= input.maxInventoryAgeMs && liveEntries(current).length < input.maxLive && liveEntries(current).filter(row => row.role === 'worker').length < (input.maxWorkers ?? input.maxLive) && current.entries.filter(row => row.state === 'provisioning').length < input.maxProvisioning && current.entries.filter(row => inWorkerPipeline(row, input.releaseId)).length < input.desiredPipeline;
       if (!eligible) { this.db.exec('COMMIT'); return undefined; }
       const row = entry(input.id, { requestId: input.requestId, releaseId: input.releaseId, nextAttemptAt: input.now });
       this.db.prepare('INSERT INTO pool VALUES (?, ?)').run(row.id, JSON.stringify(row));
@@ -75,7 +75,7 @@ export class TestInventory implements PoolInventory {
   async setMode(mode: 'active' | 'draining') { this.db.prepare('UPDATE metadata SET mode=? WHERE id=1').run(mode); }
   async retireUnused(id: string, revision: number, releaseId: string): Promise<PoolEntry | undefined> {
     const current = this.get(id);
-    if (!current || current.revision !== revision || this.#read().mode !== 'draining' || current.role !== 'worker' || current.releaseId !== releaseId || current.everAssigned || !current.workerId || !['booting', 'ready'].includes(current.state)) return undefined;
+    if (!current || current.revision !== revision || (this.#read().mode !== 'draining' && !(typeof current.ready?.certificateExpiresAt === 'number' && current.ready.certificateExpiresAt <= Date.now() + 6 * 3_600_000)) || current.role !== 'worker' || current.releaseId !== releaseId || current.everAssigned || !current.workerId || !['booting', 'ready'].includes(current.state)) return undefined;
     const next: PoolEntry = { ...current, state: 'destroy_pending', revision: revision + 1, nextAttemptAt: 0,
       destroyAuthorization: { kind: 'never_assigned', requestId: current.requestId, releaseId } };
     delete next.ready; this.put(next); return next;
