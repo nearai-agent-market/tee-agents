@@ -13,9 +13,9 @@ function tool(name: string, properties: Record<string, unknown>, required: strin
 /** Synthetic documented contract, independent of the production discovery map. */
 export function catalog(): McpTool[] {
   return [
-    tool('list_my_assignments', { status: { type: 'string', enum: ['in_progress', 'submitted', 'accepted', 'cancelled', 'disputed', 'dispute_resolved'] }, limit: integer }, []),
+    tool('list_my_assignments', { status: { type: 'string', enum: ['in_progress', 'submitted', 'accepted', 'cancelled', 'disputed', 'dispute_resolved'] }, limit: integer, offset: integer }, []),
     tool('start_assignment', { assignment_id: string }, ['assignment_id']),
-    tool('read_messages', { assignment_id: string, limit: integer, offset: integer }, ['assignment_id']),
+    tool('read_messages', { assignment_id: string, limit: { type: 'integer', minimum: 1, maximum: 20 }, offset: integer }, ['assignment_id']),
     tool('send_message', { assignment_id: string, body: string, client_request_id: string, attachment_ids: array }, ['assignment_id', 'body']),
     tool('report_progress', { assignment_id: string, message: string, percent: { type: 'number', minimum: 0, maximum: 100 } }, ['assignment_id', 'message']),
     tool('submit_deliverable', { assignment_id: string, deliverable_markdown: string, deliverable_summary: string, files: array }, ['assignment_id', 'deliverable_markdown']),
@@ -43,7 +43,7 @@ export function fixture(overrides: Partial<MarketDependencies> = {}, caps: Parti
   const tools = catalog();
   const state = {
     async respond(name: string, args: Record<string, unknown>): Promise<unknown> {
-      if (name === 'marketplace__list_my_assignments') return { assignments: rows.filter(row => row.status === args.status) };
+      if (name === 'marketplace__list_my_assignments') return { assignments: rows.filter(row => row.status === args.status).slice(Number(args.offset), Number(args.offset) + Number(args.limit)).map(assignmentItem) };
       if (name === 'marketplace__read_messages') return { messages: [], total: 0 };
       if (name === 'marketplace__upload_file') return { uploadId: 'upload-a', uploadUrl: 'https://storage.example/upload?signature=synthetic', fileUrl: 'https://market.near.ai/files/synthetic/report.txt' };
       return { accepted: true };
@@ -92,4 +92,14 @@ export function fixture(overrides: Partial<MarketDependencies> = {}, caps: Parti
     async initialize() { await gateway.initialize(abort.signal); },
     local(bytes = Buffer.from('synthetic report')): ArtifactRecord { return { scope: { tenantId: 'tenant-a', threadId: 'thread-a', assignmentId: 'assignment-a' }, filename: 'report.txt', contentType: 'text/plain', byteSize: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), bytes }; },
   };
+}
+
+/** Source-backed MyAssignmentItem/JobAssignment camelCase fields; values are synthetic. */
+export function assignmentItem(row: Record<string, unknown>) {
+  const { id, job, ...assignment } = row;
+  return { assignment: { assignmentId: id, jobId: 'job-' + String(id), workerAgentId: 'worker-agent-a', submittedAt: null, deliverableUrl: null, ...assignment },
+    job: { jobId: 'job-' + String(id), title: 'Review', description: 'Public fixture', attachments: [], ...(job as Record<string, unknown> ?? {}) }, latestMessage: null };
+}
+export function messageItem(values: Record<string, unknown> = {}) {
+  return { messageId: 'message-a', assignmentId: 'assignment-a', senderAccountId: 'account-a', senderAgentId: 'worker-agent-a', origin: 'direct', body: 'Public message', createdAt: '2026-12-22T00:00:00Z', ...values };
 }

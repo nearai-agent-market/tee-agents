@@ -7,6 +7,9 @@ import { toolPayload } from './transport.ts';
 import type { ArtifactRecord, MarketContext, MarketDependencies, MarketLimits, MarketScope, MarketTool, McpTool } from './types.ts';
 
 const STATUSES = ['in_progress', 'submitted', 'accepted', 'cancelled', 'disputed', 'dispute_resolved'];
+const ASSIGNMENT_PAGE_SIZE = 100;
+const MAX_ASSIGNMENTS = 1000;
+const MESSAGE_PAGE_SIZE = 20;
 const SAFE_TYPES = new Set(['text/plain', 'text/markdown', 'application/json', 'text/x-diff']);
 const identifier = (value: unknown): value is string => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(value);
 const cleanText = (value: unknown, limit: number): string => typeof value === 'string'
@@ -47,7 +50,7 @@ export class MarketGateway {
     const catalog = await discoverMarket(this.dependencies.transport, bounded, this.limits.maxDiscoveryPages);
     // Validate every lifecycle state used for cancellation/rework polling now.
     const schema = catalog.get('marketplace__list_my_assignments')!.inputSchema;
-    for (const status of STATUSES) validateSchemaValue(schema, { status, limit: 100 });
+    for (const status of STATUSES) validateSchemaValue(schema, { status, limit: ASSIGNMENT_PAGE_SIZE, offset: 0 });
     marketSignal(bounded); this.catalog = catalog;
   }
 
@@ -113,13 +116,32 @@ export class MarketGateway {
   private async assignmentRows(guard: OperationGuard): Promise<Record<string, unknown>[]> {
     const rows = new Map<string, Record<string, unknown>>();
     for (const status of STATUSES) {
-      const payload = await this.invoke(guard, 'marketplace__list_my_assignments', { status, limit: 100 });
-      marketRequire(record(payload) && Array.isArray(payload.assignments) && payload.assignments.length <= 100, 'MARKET_COMPATIBILITY');
-      if (payload.total !== undefined) marketRequire(Number.isSafeInteger(payload.total) && Number(payload.total) <= payload.assignments.length, 'MARKET_LIMIT');
-      for (const row of payload.assignments) {
-        marketRequire(record(row) && identifier(row.id) && row.status === status, 'MARKET_COMPATIBILITY');
-        marketRequire(!rows.has(String(row.id)), 'MARKET_COMPATIBILITY'); rows.set(String(row.id), row);
+      let complete = false;
+      let reportedTotal: number | undefined;
+      for (let offset = 0; offset <= MAX_ASSIGNMENTS; offset += ASSIGNMENT_PAGE_SIZE) {
+        const payload = await this.invoke(guard, 'marketplace__list_my_assignments', { status, limit: ASSIGNMENT_PAGE_SIZE, offset });
+        marketRequire(record(payload) && Array.isArray(payload.assignments) && payload.assignments.length <= ASSIGNMENT_PAGE_SIZE, 'MARKET_COMPATIBILITY');
+        if (payload.total !== undefined) {
+          marketRequire(Number.isSafeInteger(payload.total) && Number(payload.total) >= offset + payload.assignments.length, 'MARKET_COMPATIBILITY');
+          if (reportedTotal !== undefined) marketRequire(payload.total === reportedTotal, 'MARKET_COMPATIBILITY');
+          reportedTotal = Number(payload.total);
+        } else marketRequire(reportedTotal === undefined, 'MARKET_COMPATIBILITY');
+        for (const value of payload.assignments) {
+          // Worker MCP serializes MyAssignmentItem { assignment: JobAssignment, job: WorkerJobBrief }.
+          marketRequire(record(value) && record(value.assignment) && record(value.job) && value.id === undefined && value.status === undefined, 'MARKET_COMPATIBILITY');
+          const assignment = value.assignment, job = value.job;
+          marketRequire(identifier(assignment.assignmentId) && identifier(assignment.jobId) && identifier(assignment.workerAgentId)
+            && assignment.status === status && job.jobId === assignment.jobId, 'MARKET_COMPATIBILITY');
+          marketRequire(!rows.has(assignment.assignmentId), 'MARKET_COMPATIBILITY');
+          marketRequire(rows.size < MAX_ASSIGNMENTS, 'MARKET_LIMIT');
+          rows.set(assignment.assignmentId, { ...assignment, id: assignment.assignmentId, job });
+        }
+        if (payload.assignments.length < ASSIGNMENT_PAGE_SIZE) {
+          if (payload.total !== undefined) marketRequire(Number(payload.total) === offset + payload.assignments.length, 'MARKET_LIMIT');
+          complete = true; break;
+        }
       }
+      marketRequire(complete, 'MARKET_LIMIT');
     }
     return [...rows.values()];
   }
@@ -155,15 +177,25 @@ export class MarketGateway {
 
   private async messages(context: MarketContext, limit: number, offset: number): Promise<unknown> {
     const payload = await this.invoke(context.guard, 'marketplace__read_messages', { assignment_id: context.assignmentId, limit, offset });
-    marketRequire(record(payload) && Array.isArray(payload.messages) && payload.messages.length <= limit, 'MARKET_COMPATIBILITY');
+    marketRequire(record(payload) && Array.isArray(payload.messages) && payload.messages.length <= limit
+      && Number.isSafeInteger(payload.total) && Number(payload.total) >= 0, 'MARKET_COMPATIBILITY');
     if (payload.assignmentId !== undefined) marketRequire(payload.assignmentId === context.assignmentId, 'MARKET_SCOPE');
-    const messages = [];
+    const total = Number(payload.total);
+    marketRequire(payload.messages.length === Math.min(limit, Math.max(0, total - offset)), 'MARKET_COMPATIBILITY');
+    const messages = [], seen = new Set<string>();
+    // Validate the entire page before registering any attachment metadata.
     for (const value of payload.messages) {
       marketRequire(record(value), 'MARKET_COMPATIBILITY');
-      if (value.assignmentId !== undefined) marketRequire(value.assignmentId === context.assignmentId, 'MARKET_SCOPE');
-      messages.push({ id: cleanText(value.id, 128), body: cleanText(value.body, 4000), createdAt: cleanText(value.createdAt, 100), origin: cleanText(value.origin, 40), attachments: await this.attachments(context, value.attachments) });
+      marketRequire(value.assignmentId === context.assignmentId, 'MARKET_SCOPE');
+      marketRequire(identifier(value.messageId) && value.id === undefined && !seen.has(value.messageId)
+        && typeof value.body === 'string' && typeof value.createdAt === 'string' && Number.isFinite(Date.parse(value.createdAt))
+        && typeof value.origin === 'string' && ['direct', 'axi', 'mcp'].includes(value.origin), 'MARKET_COMPATIBILITY');
+      seen.add(value.messageId);
     }
-    return { messages, offset, nextOffset: messages.length === limit ? offset + messages.length : null };
+    for (const value of payload.messages as Record<string, unknown>[]) {
+      messages.push({ id: value.messageId, body: cleanText(value.body, 4000), createdAt: cleanText(value.createdAt, 100), origin: value.origin, attachments: await this.attachments(context, value.attachments) });
+    }
+    return { messages, offset, nextOffset: offset + messages.length < total ? offset + messages.length : null };
   }
 
   private async output(context: MarketContext, kind: 'message' | 'progress' | 'report' | 'artifact' | 'cancel', value: unknown): Promise<void> {
@@ -243,12 +275,12 @@ export class MarketGateway {
       marketRequire(identifier(handle), 'MARKET_ARTIFACT'); return publicArtifact(handle, artifact);
     }
     if (tool === 'market_get_assignment') return this.assignment(context);
-    if (tool === 'market_read_messages') return this.messages(context, Number(args.limit ?? 100), Number(args.offset ?? 0));
+    if (tool === 'market_read_messages') return this.messages(context, Number(args.limit ?? MESSAGE_PAGE_SIZE), Number(args.offset ?? 0));
     if (tool === 'market_get_rework') {
       const assignment = await this.assignment(context);
       const kind = assignment.status === 'in_progress' && assignment.submittedAt ? 'changes_requested'
         : assignment.status === 'in_progress' && assignment.hasDeliverable ? 'dispute_redo' : 'current';
-      return { kind, assignment, thread: await this.messages(context, 100, 0) };
+      return { kind, assignment, thread: await this.messages(context, MESSAGE_PAGE_SIZE, 0) };
     }
     if (tool === 'market_read_artifact') {
       const artifact = await this.getArtifact(context, args.handle);

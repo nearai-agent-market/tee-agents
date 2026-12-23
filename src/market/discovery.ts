@@ -3,7 +3,7 @@ import type { JsonSchema, McpTool, McpTransport } from './types.ts';
 
 /** Known worker fields, checked against authenticated discovery before use. */
 export const REQUIRED_TOOLS: Record<string, Record<string, string>> = {
-  marketplace__list_my_assignments: { status: 'string', limit: 'integer' },
+  marketplace__list_my_assignments: { status: 'string', limit: 'integer', offset: 'integer' },
   marketplace__start_assignment: { assignment_id: 'string' },
   marketplace__read_messages: { assignment_id: 'string', limit: 'integer', offset: 'integer' },
   marketplace__send_message: { assignment_id: 'string', body: 'string', client_request_id: 'string', attachment_ids: 'array' },

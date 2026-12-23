@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { MarketGateway } from '../../src/market/gateway.ts';
-import { fixture, limits } from './fixtures.ts';
+import { fixture, limits, assignmentItem, messageItem } from './fixtures.ts';
 
 test('authenticated discovery is required and exposes only granted local tools', async () => {
   const f = fixture();
@@ -30,7 +30,7 @@ test('worker assignment projection omits every other assignment and injects its 
   const result = await f.gateway.call(f.context, 'market_get_assignment', {});
   assert.equal(JSON.stringify(result).includes('Foreign'), false);
   await f.gateway.call(f.context, 'market_read_messages', {});
-  assert.deepEqual(f.calls.at(-1), { name: 'marketplace__read_messages', args: { assignment_id: 'assignment-a', limit: 100, offset: 0 } });
+  assert.deepEqual(f.calls.at(-1), { name: 'marketplace__read_messages', args: { assignment_id: 'assignment-a', limit: 20, offset: 0 } });
   for (const extra of ['assignment_id', 'assignmentId', 'tenantId', 'job_id', 'url', 'apiKey']) {
     await assert.rejects(f.gateway.call(f.context, 'market_send_message', { request_key: 'one', body: 'hello', [extra]: 'foreign' }), { code: 'MARKET_REQUEST' });
   }
@@ -39,10 +39,10 @@ test('worker assignment projection omits every other assignment and injects its 
 
 test('private upstream token, URLs, cross-assignment messages and metadata are not passed through', async () => {
   const f = fixture(); await f.initialize(); const credential = 'aat_' + '1'.repeat(32);
-  f.state.respond = async () => ({ assignmentId: 'assignment-a', messages: [{ id: 'message-a', body: `See https://storage.example/x?sig=private and ${credential}`, secret: 'private', attachments: [] }] });
+  f.state.respond = async () => ({ assignmentId: 'assignment-a', total: 1, messages: [messageItem({ body: `See https://storage.example/x?sig=private and ${credential}`, secret: 'private', attachments: [] })] });
   const result = JSON.stringify(await f.gateway.call(f.context, 'market_read_messages', {}));
   assert.equal(result.includes('https://'), false); assert.equal(result.includes(credential), false); assert.equal(result.includes('"secret"'), false);
-  f.state.respond = async () => ({ messages: [{ assignmentId: 'assignment-b', body: 'Foreign private body' }] });
+  f.state.respond = async () => ({ total: 1, messages: [messageItem({ assignmentId: 'assignment-b', body: 'Foreign private body' })] });
   await assert.rejects(f.gateway.call(f.context, 'market_read_messages', {}), { code: 'MARKET_SCOPE' });
 });
 
@@ -128,7 +128,7 @@ test('bounded read attachment transport verifies bytes and only returns an opaqu
   const bytes = Buffer.from('buyer note');
   const f = fixture({ files: { async put() {}, async get(url, max) { assert.equal(url, 'https://storage.example/read?signature=private'); assert.equal(max, bytes.length); return bytes; } } });
   await f.initialize(); const a = f.local(bytes);
-  f.state.respond = async () => ({ messages: [{ body: 'Input', attachments: [{ filename: a.filename, contentType: a.contentType, byteSize: a.byteSize, sha256: a.sha256, downloadUrl: 'https://storage.example/read?signature=private' }] }] });
+  f.state.respond = async () => ({ total: 1, messages: [messageItem({ body: 'Input', attachments: [{ filename: a.filename, contentType: a.contentType, byteSize: a.byteSize, sha256: a.sha256, downloadUrl: 'https://storage.example/read?signature=private' }] })] });
   const messages = await f.gateway.call(f.context, 'market_read_messages', {}) as { messages: Array<{ attachments: Array<{ handle: string }> }> };
   assert.equal(JSON.stringify(messages).includes('signature'), false);
   const artifact = await f.gateway.call(f.context, 'market_read_artifact', { handle: messages.messages[0]!.attachments[0]!.handle }) as { base64: string };
@@ -158,7 +158,7 @@ test('start, progress and cancellation map to documented upstream tools with bou
 test('admission, message/schema, discovery pagination and report byte limits fail without extra calls', async () => {
   let release!: () => void; const held = new Promise<void>(resolve => { release = resolve; });
   const f = fixture({}, { maxConcurrentOperations: 1 }); await f.initialize();
-  f.state.respond = async () => { await held; return { messages: [] }; };
+  f.state.respond = async () => { await held; return { messages: [], total: 0 }; };
   const running = f.gateway.call(f.context, 'market_read_messages', {});
   await assert.rejects(f.gateway.call(f.context, 'market_read_messages', {}), { code: 'MARKET_LIMIT' });
   release(); await running;
@@ -167,4 +167,85 @@ test('admission, message/schema, discovery pagination and report byte limits fai
   assert.equal(f.calls.length, 1);
   const pages = fixture({ transport: { async request(method) { return method === 'initialize' ? { protocolVersion: '2025-06-18' } : { tools: [], nextCursor: 'another' }; } } }, { maxDiscoveryPages: 1 });
   await assert.rejects(pages.initialize(), { code: 'MARKET_LIMIT' });
+});
+
+test('nested worker serialization projects assignment and message identities without private account metadata', async () => {
+  const f = fixture(); await f.initialize();
+  const result = await f.gateway.call(f.context, 'market_get_assignment', {}) as { id: string; title: string; status: string };
+  assert.equal(result.id, 'assignment-a'); assert.equal(result.title, 'Review'); assert.equal(result.status, 'in_progress');
+  assert.equal(JSON.stringify(result).includes('worker-agent'), false);
+  f.state.respond = async () => ({ messages: [messageItem()], total: 1 });
+  const page = await f.gateway.call(f.context, 'market_read_messages', {}) as { messages: Array<{ id: string }>; nextOffset: null };
+  assert.equal(page.messages[0]!.id, 'message-a'); assert.equal(page.nextOffset, null);
+  assert.equal(JSON.stringify(page).includes('senderAccountId'), false); assert.equal(JSON.stringify(page).includes('worker-agent'), false);
+});
+
+test('assignment scan follows full pages and rejects repeated, mismatched and legacy flat rows', async () => {
+  const f = fixture(); await f.initialize();
+  f.rows.splice(0, f.rows.length, ...Array.from({ length: 101 }, (_, i) => ({ id: 'assignment-' + i, status: 'in_progress', job: {} })));
+  const found = await f.gateway.listAssignments(f.context.guard);
+  assert.equal(found.length, 101);
+  assert.deepEqual(f.calls.filter(c => c.args.status === 'in_progress').map(c => c.args.offset), [0, 100]);
+  const valid = assignmentItem({ id: 'assignment-a', status: 'in_progress' });
+  for (const response of [
+    [valid, valid],
+    [{ ...valid, job: { ...valid.job, jobId: 'other-job' } }],
+    [{ ...valid, assignment: { ...valid.assignment, status: 'submitted' } }],
+    [{ ...valid, id: 'other-assignment' }],
+    [{ id: 'assignment-a', status: 'in_progress', job: {} }],
+    [{ ...valid, assignment: { ...valid.assignment, assignmentId: undefined } }],
+  ]) {
+    f.state.respond = async () => ({ assignments: response });
+    await assert.rejects(f.gateway.listAssignments(f.context.guard), { code: 'MARKET_COMPATIBILITY' });
+  }
+  f.state.respond = async (_name, args) => ({ assignments: args.status === 'in_progress' ? Array.from({ length: 100 }, (_, i) => assignmentItem({ id: 'assignment-' + i, status: 'in_progress' })) : [] });
+  await assert.rejects(f.gateway.listAssignments(f.context.guard), { code: 'MARKET_COMPATIBILITY' });
+});
+
+test('assignment inventory exceeds the fixed complete-scan bound without claiming a partial list', async () => {
+  const f = fixture(); await f.initialize();
+  f.state.respond = async (_name, args) => ({ assignments: Array.from({ length: 100 }, (_, i) => assignmentItem({ id: 'assignment-' + (Number(args.offset) + i), status: args.status })) });
+  await assert.rejects(f.gateway.listAssignments(f.context.guard), { code: 'MARKET_LIMIT' });
+  assert.equal(f.calls.length, 11);
+});
+
+test('message pages use the documented twenty-row ceiling and exact total for continuation', async () => {
+  const f = fixture(); await f.initialize();
+  f.state.respond = async (_name, args) => ({ total: 21, messages: Array.from({ length: Math.min(Number(args.limit), 21 - Number(args.offset)) }, (_, i) => messageItem({ messageId: 'message-' + (Number(args.offset) + i) })) });
+  const first = await f.gateway.call(f.context, 'market_read_messages', {}) as { nextOffset: number };
+  assert.equal(first.nextOffset, 20);
+  const last = await f.gateway.call(f.context, 'market_read_messages', { offset: first.nextOffset }) as { nextOffset: null; messages: unknown[] };
+  assert.equal(last.messages.length, 1); assert.equal(last.nextOffset, null);
+  const calls = f.calls.length;
+  await assert.rejects(f.gateway.call(f.context, 'market_read_messages', { limit: 21 }), { code: 'MARKET_REQUEST' });
+  assert.equal(f.calls.length, calls);
+});
+
+test('messages reject missing scope, duplicate IDs, wrong aliases and contradictory pagination before registering files', async () => {
+  const f = fixture(); await f.initialize();
+  for (const [page, code] of [
+    [{ messages: [messageItem({ assignmentId: undefined })], total: 1 }, 'MARKET_SCOPE'],
+    [{ messages: [messageItem(), messageItem()], total: 2 }, 'MARKET_COMPATIBILITY'],
+    [{ messages: [messageItem({ id: 'another-id' })], total: 1 }, 'MARKET_COMPATIBILITY'],
+    [{ messages: [messageItem({ messageId: undefined })], total: 1 }, 'MARKET_COMPATIBILITY'],
+    [{ messages: [messageItem({ origin: 'unexpected-private-field' })], total: 1 }, 'MARKET_COMPATIBILITY'],
+    [{ messages: [messageItem({ origin: ['direct'] })], total: 1 }, 'MARKET_COMPATIBILITY'],
+    [{ messages: [messageItem({ createdAt: 'bad-date' })], total: 1 }, 'MARKET_COMPATIBILITY'],
+    [{ messages: [messageItem()], total: 2 }, 'MARKET_COMPATIBILITY'],
+    [{ messages: [messageItem()] }, 'MARKET_COMPATIBILITY'],
+  ] as const) {
+    f.state.respond = async () => page;
+    await assert.rejects(f.gateway.call(f.context, 'market_read_messages', {}), { code });
+    assert.equal(f.records.size, 0);
+  }
+});
+
+
+test('assignment scan rejects changing optional totals instead of declaring the later short page complete', async () => {
+  const f = fixture(); await f.initialize();
+  f.state.respond = async (_name, args) => Number(args.offset) === 0
+    ? { total: 101, assignments: Array.from({ length: 100 }, (_, i) => assignmentItem({ id: 'assignment-' + i, status: args.status })) }
+    : { total: 100, assignments: [] };
+  await assert.rejects(f.gateway.listAssignments(f.context.guard), { code: 'MARKET_COMPATIBILITY' });
+  assert.equal(f.calls.length, 2);
 });

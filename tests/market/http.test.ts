@@ -45,7 +45,7 @@ test('pinned OpenCode newer initialization negotiates supported protocol, with J
   assert.equal(incompatible.status, 503);
   const tool = await (await f.rpc('tools/call', { name: 'market_read_messages', arguments: {}, _meta: { progressToken: 2, 'ai.opencode/sessionID': 'ses_synthetic' } })).json();
   assert.equal(tool.result.isError, false);
-  assert.deepEqual(f.calls.at(-1)!.args, { assignment_id: 'assignment-a', limit: 100, offset: 0 });
+  assert.deepEqual(f.calls.at(-1)!.args, { assignment_id: 'assignment-a', limit: 20, offset: 0 });
   const foreign = await f.rpc('tools/call', { name: 'market_read_messages', arguments: {}, _meta: { assignment_id: 'foreign' } });
   assert.equal(foreign.status, 400);
 });
