@@ -1,5 +1,6 @@
 {
-  "schema": "tee-agents/benchmark-manifest/v2",
+  "schema": "tee-agents/benchmark-manifest/v3",
+  "targetSessions": 11,
   "runId": "REQUIRED_UNIQUE_AUTHORIZED_RUN",
   "packageDigest": "REQUIRED_MIGRATED_PACKAGE_DIGEST",
   "imageDigest": "REQUIRED_RUNTIME_IMAGE_DIGEST",
@@ -10,15 +11,25 @@
   "networkPolicyDigest": "REQUIRED_APPROVED_NETWORK_POLICY_DIGEST",
   "fixtureSetDigest": "REQUIRED_AUTHORIZED_FIXTURE_SET_DIGEST",
   "rubricDigest": "REQUIRED_INDEPENDENT_RUBRIC_DIGEST",
-  "fixtureIds": ["REQUIRED_FIXTURE_ID"],
+  "fixtureIds": [
+    "REQUIRED_FIXTURE_ID"
+  ],
   "assignmentEnvironment": "owner-controlled-non-paying",
   "authorizationRef": "REQUIRED_DURABLE_AUTHORIZATION",
-  "stages": [1, 5, 10, 25, 50],
+  "stages": [
+    1,
+    5,
+    10,
+    11
+  ],
   "commonActiveMs": 1000,
   "observationWindowMs": 250,
   "warmRequestWindowMs": 1000,
   "completionDeadlineMs": 600000,
-  "budget": { "currency": "USD", "maximumMicros": 0 },
+  "budget": {
+    "currency": "USD",
+    "maximumMicros": 0
+  },
   "limits": {
     "peakLiveCvms": 0,
     "inputTokensPerSession": 0,

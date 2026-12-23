@@ -42,6 +42,8 @@ export interface ControlBootstrapOptions {
   files: FileCheckpointStore;
   backups: ResticBackups;
   stagingDirectory: string;
+  /** Trusted concurrent checkpoint uploads (1..1000); defaults to eight. Staged bytes and TTL are unchanged. */
+  maxConcurrentCheckpointUploads?: number;
   provider: WorkerProvider;
   pool: Pick<WarmPoolController, 'tick' | 'close'>;
   operator?: { auth: OperatorAuthenticator; journal: ProvisionJournal; template: PhalaTemplate; assignments?: RequestListener; messageReceipts?: Pick<DurableMarketRecords, 'getResult'>; reportReceipts?: Pick<DurableMarketRecords, 'getResult'>; inferenceEvidence?: Pick<GatewayRecords, 'summarizeInferenceEvidence'> };
@@ -66,6 +68,7 @@ export interface ControlBootstrapOptions {
 
 /** Single durable control owner. No source, paths or account credentials are supplied by agents. */
 export function createControlBootstrap(options: ControlBootstrapOptions, attester?: EvidenceAttester) {
+  const maxUploads = Object.hasOwn(options, 'maxConcurrentCheckpointUploads') ? positiveInteger(options.maxConcurrentCheckpointUploads!, 1000) : 8;
   const bootstrapReceipt = options.bootstrapReceipt === undefined ? undefined : validateControlBootstrapReceipt(options.bootstrapReceipt);
   invariant(options.store.mode === 'phala' && options.provider.mode === 'phala', 'DEPLOYMENT_REQUIRED', 'Remote service composition requires Phala adapters.');
   validatePoolRelease(options.release);
@@ -115,7 +118,7 @@ export function createControlBootstrap(options: ControlBootstrapOptions, atteste
     remove: async scope => { store.removeBackupReceipts(scope); },
   }, deletionGuard });
   const authenticateWorker = createWorkerPeerAuthenticator(store.pool);
-  const transfer = new CheckpointTransferService({ files, stagingDirectory: options.stagingDirectory, authenticateWorker,
+  const transfer = new CheckpointTransferService({ files, stagingDirectory: options.stagingDirectory, maxUploads, authenticateWorker,
     authorizeUpload: async (lease, checkpoint) => { const result = uploadGuard(lease, checkpoint); await result.assertActive(); return result; },
     authorizeRestore: async (lease, checkpoint) => {
       const result = guard(lease, () => invariant(isDeepStrictEqual(store.enrollmentCheckpoint(lease), checkpoint), 'CHECKPOINT_MISMATCH', 'Restore is limited to the exact assigned checkpoint.'));

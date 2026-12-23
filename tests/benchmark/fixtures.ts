@@ -1,11 +1,11 @@
 /** UNIT TEST DATA ONLY. This is intentionally fabricated authority-shaped data,
  * never evidence of a live Phala, NEAR or Market run. No production adapter imports it. */
 import { manifestDigest } from '../../src/benchmark/manifest.ts';
-import type { BenchmarkManifest, BenchmarkObserver, FrozenManifest, ObservedRun, Scope, WorkObservation } from '../../src/benchmark/types.ts';
+import type { BenchmarkManifestV2, BenchmarkManifestV3, BenchmarkObserver, FrozenManifest, ObservedRun, Scope, WorkObservation } from '../../src/benchmark/types.ts';
 
 export const digest = (character = 'a') => `sha256:${character.repeat(64)}`;
 export const START = 1_000_000;
-export function fixtureManifest(): BenchmarkManifest {
+export function fixtureManifest(): BenchmarkManifestV2 {
   return {
     schema: 'tee-agents/benchmark-manifest/v2', runId: 'unit-test-only', packageDigest: digest(), imageDigest: digest('b'), runtimeVersion: '2.6.7',
     modelId: 'unit-fixture-model', modelPolicyDigest: digest('c'), phalaPolicyDigest: digest('d'), networkPolicyDigest: digest('e'),
@@ -17,15 +17,18 @@ export function fixtureManifest(): BenchmarkManifest {
       reportBytesPerSession: 1_000_000, checkpointBytesPerSession: 10_000_000 },
   };
 }
-export function fixture() {
-  const manifest = fixtureManifest();
+export function fixtureManifest11(): BenchmarkManifestV3 {
+  return { ...fixtureManifest(), schema: 'tee-agents/benchmark-manifest/v3', targetSessions: 11, stages: [1, 5, 10, 11], limits: { ...fixtureManifest().limits, peakLiveCvms: 12 } };
+}
+export function fixture(target: 11 | 50 = 50) {
+  const manifest = target === 11 ? fixtureManifest11() : fixtureManifest();
   const freeze: FrozenManifest = { manifest, digest: manifestDigest(manifest), frozenAt: START - 1000, authorityRef: 'unit-freeze' };
   const time = (offset: number) => START + offset;
   const record = (ref: string) => ({ ref, origin: 'live' as const }); // Only simulate the privileged adapter boundary inside tests.
   const run: ObservedRun = {
     runId: manifest.runId, manifestDigest: freeze.digest, startedAt: START, endedAt: time(60_000), termination: 'completed',
     stages: [], sessions: [], workers: [], work: [], reports: [], checkpoints: [], restores: [], allocations: [], gates: [],
-    resources: { ...record('resources'), source: 'resource-observer', observedAt: time(60_000), currency: 'USD', totalCostMicros: 1000, peakLiveCvms: 50, sessions: [] },
+    resources: { ...record('resources'), source: 'resource-observer', observedAt: time(60_000), currency: 'USD', totalCostMicros: 1000, peakLiveCvms: target, sessions: [] },
   };
   let stageStart = 10_000;
   for (const target of manifest.stages) {
@@ -38,9 +41,9 @@ export function fixture() {
     modelId: manifest.modelId, modelPolicyDigest: manifest.modelPolicyDigest, verification: 'provider_tee', verificationRef: `receipt-${label}`,
     verifiedAt: time(end + 1), releasedAt: time(end + 2), inputTokens: 10, outputTokens: 20,
   });
-  for (let i = 0; i < 50; i++) {
+  for (let i = 0; i < target; i++) {
     const scope = { tenantId: 'tenant', threadId: `thread-${i}`, assignmentId: `assignment-${i}` };
-    const intro = i === 0 ? 10_000 : i < 5 ? 11_000 : i < 10 ? 12_000 : i < 25 ? 13_000 : 14_000;
+    const intro = 10_000 + manifest.stages.findIndex(size => i < size) * 1000;
     const restored = i === 0; const oldEnd = restored ? 20_000 : 60_000;
     const workerRef = `worker-${i}`;
     run.workers.push({ ...record(workerRef), ...scope, source: 'phala-admission', provider: 'phala', workerId: `id-${i}`, cvmId: `cvm-${i}`, generation: 1,

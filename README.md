@@ -2,7 +2,7 @@
 
 OpenCode agent hosting with durable threads, disposable workers, and adapters for Phala confidential VMs and NEAR AI confidential inference.
 
-**Status: preproduction implementation.** Local execution and failure handling are tested. Separate live worker/control startup, public confidential inference and cloud backup checks have passed; end-to-end agent execution and 50-session acceptance remain required. This repository does not yet provide a deployed confidential hosting service. See the [live check results](docs/operations/live-service-preflight-2026-12-22.md).
+**Status: preproduction implementation.** Local execution and failure handling are tested. Separate live worker/control startup, public confidential inference and cloud backup checks have passed; end-to-end agent execution and the current 11-session acceptance check remain required. The original 50-session check is deferred. This repository does not yet provide a deployed confidential hosting service. See the [live check results](docs/operations/live-service-preflight-2026-12-22.md).
 
 A thread keeps its conversation and files after its worker stops. While active, it owns one worker exclusively. Follow-up turns reuse that worker; suspension saves a consistent checkpoint and destroys it. Resumption creates a fresh worker from the saved checkpoint. Used workers never return to the warm pool.
 
@@ -72,7 +72,7 @@ Source-only packages are supported. Packages requiring dependency installation r
 
 [Red Timmy](agents/red-timmy/README.md) contains review instructions, rules and the existing verdict schema. It contains no cloud provisioning, provider credentials or Market transport code. This first package performs read-only review; it does not claim parity with legacy attack-container execution. Agent communication with Market goes through the platform's scoped MCP gateway.
 
-Live acceptance requires a short functional check: 50 distinct sessions doing real work concurrently on Phala workers, verified NEAR inference, and one fresh-worker restore preserving conversation and files. The default overlap is one second; no endurance run is required. A synthetic benchmark passing locally cannot satisfy that gate. See the [production readiness requirements](docs/operations/production-readiness.md).
+The current live acceptance target is a short functional check of **11 distinct sessions** doing real work concurrently on Phala workers, verified NEAR inference, and one fresh-worker restore preserving conversation and files. The default overlap is one second; no endurance run is required. The user deferred the original 50-session check on 2026-12-23. The two targets have separate frozen benchmark profiles; passing 11 does not establish 50-session capacity. A synthetic benchmark passing locally cannot satisfy either gate. See the [production readiness requirements](docs/operations/production-readiness.md).
 
 ## Boundaries and operational limits
 

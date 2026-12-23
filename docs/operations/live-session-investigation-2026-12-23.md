@@ -161,7 +161,7 @@ failure cause without changing the public `TRANSFER_UNCERTAIN` error or retrying
 the request. An actual TLS regression records `commit/timeout`, preserves the
 dirty worker and local snapshot, and keeps the outcome uncertain even if the
 server later completes its backup. Legacy records receive no inferred cause.
-All 933 local tests pass with zero skips, together with type checking and build;
+At that revision, all 933 local tests passed with zero skips, together with type checking and build;
 this does not retrospectively identify the failed cloud requests.
 
 The separate operator inventory-refresh and shutdown-ownership changes pass
@@ -189,3 +189,32 @@ cleanup passed. This proves local OpenCode/live NEAR interoperability. Live
 cloud agent completion, fresh-worker recovery and 50-session acceptance remain
 unproven.
 
+
+
+## Eleven-session local simulation
+
+The requested short check was reduced to eleven sessions; the original fifty-session
+benchmark remains deferred. Two fresh local integration attempts found an upload
+admission limit: the control service admitted eight checkpoint uploads and rejected
+three with `capture/TRANSFER_CAPACITY`. The instrumented attempt received eight
+HTTP 200 and three HTTP 429 responses at upload creation. All eight admitted backups
+completed within their existing deadlines; increasing those deadlines was unnecessary.
+Both attempts' owned containers and networks were independently confirmed absent.
+
+Trusted configuration now permits an explicit checkpoint-upload limit. Existing
+deployments retain eight slots; the eleven-session preparation sets eleven. The
+aggregate 4 GiB staging limit, upload expiry, authentication, lease checks and
+uncertain-outcome preservation remain unchanged. Admission tests cover eleven
+successful distinct leases, rejection of a twelfth, the default eight, and exhaustion
+of the unchanged byte budget.
+
+A fresh local rerun completed all eleven concurrent sessions, committed their
+checkpoints, and continued one session on a different worker with its prior
+conversation and workspace file. It used real OpenCode, TLS/mTLS, SQLite and restic,
+with simulated cloud provisioning, attestation and inference. This is functional
+simulation evidence, not live Phala, confidential inference, Market report quality
+or benchmark acceptance. Completion and backup deadlines were unchanged.
+
+The successful run exited zero; separate post-run checks confirmed all twelve owned
+containers and networks absent and all eleven threads deleted. The complete local
+suite passes 1,002 tests with zero skips, with type checking and build also passing.

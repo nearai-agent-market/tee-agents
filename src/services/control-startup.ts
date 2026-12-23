@@ -181,6 +181,7 @@ export async function startControl(configPath: string, receipt?: ControlBootstra
     const backups = new ResticBackups({ repository: backupRepository, keys: new DstackBackupKeys({ socket: config.dstackEndpoint, rootEpoch: config.backup.rootEpoch, appEpoch: config.backup.appEpoch }), binary: config.backup.binary, timeoutMs: config.backup.timeoutMs, maxParallel: config.backup.maxParallel });
     progress.advance('service_construction');
     service = progress.construct(() => createControlBootstrap({ store, auth, content: new ThreadContentStore(config.paths.content, config.limits.contentBytes), registry: new PackageRegistry(config.paths.packages, release.imageDigest), files: new FileCheckpointStore(config.paths.checkpoints, { limits: config.limits.checkpoint }), backups, stagingDirectory: config.paths.transferStaging,
+      ...(config.limits.checkpointUploads === undefined ? {} : { maxConcurrentCheckpointUploads: config.limits.checkpointUploads }),
       ...(bootstrapReceipt === undefined ? {} : { bootstrapReceipt }),
       ...(operatorAuth === undefined ? {} : { operator: { auth: operatorAuth, journal: provisionJournal, template: phalaTemplate as unknown as PhalaTemplate,
         assignments: createOperatorAssignmentHandler({ auth: operatorAuth, store, policy: assignments }), messageReceipts: durable, reportReceipts: durable, inferenceEvidence: durable } }),

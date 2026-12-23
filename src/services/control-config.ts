@@ -36,7 +36,7 @@ export interface ControlConfiguration {
   backup: ControlBackupConfiguration;
   inference: { apiKeyPath: string; policyPath: string; githubProvenanceTokenPath?: string };
   market: { tokenPath: string; policyPath: string; limits: MarketLimits; uploadOrigins: string[]; downloadOrigins: string[] };
-  limits: { contentBytes: number; gatewayRecordBytes: number; gatewayThreadBytes: number; checkpoint: CheckpointLimits };
+  limits: { contentBytes: number; gatewayRecordBytes: number; gatewayThreadBytes: number; checkpoint: CheckpointLimits; checkpointUploads?: number };
   schedulerIntervalMs: number;
   idleTimeoutMs: number;
   requestTimeoutMs: number;
@@ -65,7 +65,8 @@ export function validateControlConfiguration(raw: unknown, configPath: string): 
   fields(raw.inference, ['apiKeyPath', 'policyPath'], ['githubProvenanceTokenPath']);
   fields(raw.market, ['tokenPath', 'policyPath', 'limits', 'uploadOrigins', 'downloadOrigins']);
   fields(raw.market.limits, ['maxArtifactBytes', 'maxReportBytes', 'operationTimeoutMs', 'maxConcurrentOperations', 'maxDiscoveryPages']);
-  fields(raw.limits, ['contentBytes', 'gatewayRecordBytes', 'gatewayThreadBytes', 'checkpoint']);
+  fields(raw.limits, ['contentBytes', 'gatewayRecordBytes', 'gatewayThreadBytes', 'checkpoint'], ['checkpointUploads']);
+  if (Object.hasOwn(raw.limits, 'checkpointUploads')) positiveInteger(raw.limits.checkpointUploads as number, 1000);
   fields(raw.limits.checkpoint, ['maxFiles', 'maxBytes', 'maxFileBytes', 'maxDepth', 'maxManifestBytes']);
   const config = structuredClone(raw) as unknown as ControlConfiguration;
   const roots = [...Object.values(config.paths), ...(config.backup.kind === 's3' ? [] : [config.backup.root])].map(canonicalPath);

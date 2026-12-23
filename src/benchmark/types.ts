@@ -1,12 +1,11 @@
-export interface BenchmarkManifest {
-  schema: 'tee-agents/benchmark-manifest/v2'; runId: string;
+interface BenchmarkManifestFields {
+  runId: string;
   packageDigest: string; imageDigest: string; runtimeVersion: '2.6.7';
   modelId: string; modelPolicyDigest: string; phalaPolicyDigest: string; networkPolicyDigest: string;
   fixtureSetDigest: string; rubricDigest: string;
   fixtureIds: string[];
   assignmentEnvironment: 'owner-controlled-non-paying' | 'agreed-test-environment';
   authorizationRef: string;
-  stages: [1, 5, 10, 25, 50];
   commonActiveMs: number; observationWindowMs: number; warmRequestWindowMs: number;
   completionDeadlineMs: number;
   budget: { currency: 'USD'; maximumMicros: number };
@@ -16,6 +15,16 @@ export interface BenchmarkManifest {
     storageBytesPerSession: number; reportBytesPerSession: number; checkpointBytesPerSession: number;
   };
 }
+/** Existing frozen v2 artifacts always mean the original fifty-session profile. */
+export interface BenchmarkManifestV2 extends BenchmarkManifestFields {
+  schema: 'tee-agents/benchmark-manifest/v2'; stages: [1, 5, 10, 25, 50];
+}
+/** A distinct acceptance target; it never upgrades or reinterprets v2 evidence. */
+export interface BenchmarkManifestV3 extends BenchmarkManifestFields {
+  schema: 'tee-agents/benchmark-manifest/v3'; targetSessions: 11; stages: [1, 5, 10, 11];
+}
+export type BenchmarkManifest = BenchmarkManifestV2 | BenchmarkManifestV3;
+export type BenchmarkStageTarget = BenchmarkManifest['stages'][number];
 export interface FrozenManifest { manifest: BenchmarkManifest; digest: string; frozenAt: number; authorityRef: string }
 export interface Scope { tenantId: string; threadId: string; assignmentId: string }
 export interface Evidence { ref: string; origin: 'live' | 'local' | 'synthetic' }
@@ -40,7 +49,7 @@ export interface SessionObservation extends Scope {
   reportRef: string; checkpointRef: string;
 }
 export interface StageObservation extends Evidence {
-  source: 'benchmark-observer'; target: 1 | 5 | 10 | 25 | 50; startedAt: number; endedAt: number; threadIds: string[];
+  source: 'benchmark-observer'; target: BenchmarkStageTarget; startedAt: number; endedAt: number; threadIds: string[];
 }
 export interface ReportObservation extends Evidence, Scope {
   source: 'fixture-validator'; packageDigest: string; fixtureSetDigest: string; rubricDigest: string;
@@ -92,11 +101,12 @@ export interface BenchmarkObserver {
    * This is not a callback that trusts an agent's success flag. No default implementation exists. */
   verifyAuthority(freeze: FrozenManifest, run: ObservedRun): Promise<void>;
 }
-export interface BenchmarkResult {
-  schema: 'tee-agents/benchmark-result/v2'; runId: string; status: 'passed' | 'failed';
+export type BenchmarkResultProfile = { schema: 'tee-agents/benchmark-result/v2' } | { schema: 'tee-agents/benchmark-result/v3'; targetSessions: 11 };
+export type BenchmarkResult = BenchmarkResultProfile & {
+  runId: string; status: 'passed' | 'failed';
   manifestDigest?: string; failures: string[];
   metrics?: { participants: number; commonActiveMs: number; restoredThreads: number;
     warmAllocations: number; warmP95Ms: number | null; additionalWarmAllocations: number; additionalWarmP95Ms: number | null;
     coldAllocations: number; coldP95Ms: number | null;
     admissionP95Ms: number | null; restoreP95Ms: number | null; firstWorkP95Ms: number | null; totalCostMicros: number };
-}
+};

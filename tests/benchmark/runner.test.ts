@@ -5,11 +5,11 @@ import { evaluateBenchmark } from '../../src/benchmark/evaluate.ts';
 import type { BenchmarkDriver, BenchmarkRunGuard } from '../../src/benchmark/runner.ts';
 import { fixture, START } from './fixtures.ts';
 
-function setup() {
-  const f = fixture(); const calls: string[] = []; let now = START; let cost = 1; const controller = new AbortController();
+function setup(target: 11 | 50 = 50) {
+  const f = fixture(target); const calls: string[] = []; let now = START; let cost = 1; const controller = new AbortController();
   const driver: BenchmarkDriver = {
     mode: 'live', verifyPrerequisites: async () => { calls.push('prerequisites'); },
-    budgetExposure: async () => ({ observedAt: now, currency: 'USD', totalMicros: cost, liveCvms: 50 }),
+    budgetExposure: async () => ({ observedAt: now, currency: 'USD', totalMicros: cost, liveCvms: target }),
     runStage: async (_freeze, target, guard) => { await guard.assertAdmission(); calls.push(`stage-${target}`); },
     runRecovery: async (_freeze, count, guard) => { await guard.assertAdmission(); calls.push(`recovery-${count}`); },
     stopWork: async (_runId, options) => { assert.equal(options.preserveUnsaved, true); calls.push('stop-preserving-unsaved'); },
@@ -100,4 +100,55 @@ test('cleanup failure appends to the original evaluator failure codes', async ()
   assert.equal(result.status, 'failed');
   assert.deepEqual(result.failures, [...expected.failures, 'BENCHMARK_QUIESCENCE_OR_RECORDING_FAILED']);
   assert.equal(f.calls.at(-1), 'finish-failed'); assert.ok(!JSON.stringify(result).includes('private'));
+});
+
+test('v3 runner dispatches 1/5/10/11 and one fresh restore with explicit eleven-session result', async () => {
+  const f = setup(11), result = await runBenchmark(f.manifest, f.options);
+  assert.equal(result.status, 'passed'); assert.equal(result.schema, 'tee-agents/benchmark-result/v3'); assert.equal('targetSessions' in result && result.targetSessions, 11);
+  assert.equal(result.manifestDigest, f.freeze.digest);
+  assert.deepEqual(f.calls, ['freeze', 'prerequisites', 'stage-1', 'stage-5', 'stage-10', 'stage-11', 'recovery-1', 'finish-completed']);
+});
+
+test('v3 recovery failure fences retained admission and preserves unsaved workers with target eleven', async () => {
+  const f = setup(11); let retained: BenchmarkRunGuard | undefined;
+  f.driver.runRecovery = async (_freeze, count, guard) => { assert.equal(count, 1); retained = guard; throw new Error('private restore failure'); };
+  const result = await runBenchmark(f.manifest, f.options);
+  assert.equal(result.schema, 'tee-agents/benchmark-result/v3'); assert.equal('targetSessions' in result && result.targetSessions, 11);
+  assert.deepEqual(result.failures, ['BENCHMARK_DRIVER_FAILED']); assert.deepEqual(f.calls.slice(-2), ['stop-preserving-unsaved', 'finish-failed']);
+  assert(retained?.signal.aborted); await assert.rejects(retained.assertAdmission(), /admission stopped/); assert(!JSON.stringify(result).includes('private'));
+});
+
+test('v3 deadline at the final eleven stage prevents recovery without changing the frozen target', async () => {
+  const f = setup(11); f.driver.runStage = async (_freeze, target) => { f.calls.push(`stage-${target}`); if (target === 11) f.setTime(START + f.manifest.completionDeadlineMs); };
+  const result = await runBenchmark(f.manifest, f.options);
+  assert.equal(result.schema, 'tee-agents/benchmark-result/v3'); assert.equal('targetSessions' in result && result.targetSessions, 11);
+  assert.deepEqual(result.failures, ['BENCHMARK_DEADLINE']); assert(!f.calls.includes('recovery-1')); assert(f.calls.includes('stop-preserving-unsaved'));
+});
+
+test('runner rejects an independently passing observer for another same-run frozen profile', async () => {
+  for (const target of [11, 50] as const) {
+    const f = setup(target), other = fixture(target === 11 ? 50 : 11);
+    assert.equal(f.manifest.runId, other.manifest.runId);
+    const result = await runBenchmark(f.manifest, { ...f.options, observer: other.observer });
+    assert.equal(result.status, 'failed'); assert.equal(result.manifestDigest, f.freeze.digest); assert.deepEqual(result.failures, ['BENCHMARK_RESULT_BINDING']);
+    assert.equal(result.schema, target === 11 ? 'tee-agents/benchmark-result/v3' : 'tee-agents/benchmark-result/v2');
+    assert.equal('targetSessions' in result ? result.targetSessions : 50, target); assert.equal(result.metrics, undefined);
+    assert(f.calls.includes('stop-preserving-unsaved')); assert.equal(f.calls.at(-1), 'finish-failed');
+  }
+});
+
+test('v3 failed evaluation keeps its exact eleven-target evidence failures and metrics', async () => {
+  const f = setup(11); f.run.sessions.pop();
+  const result = await runBenchmark(f.manifest, f.options);
+  assert.equal(result.status, 'failed'); assert.equal(result.schema, 'tee-agents/benchmark-result/v3'); assert.equal('targetSessions' in result && result.targetSessions, 11);
+  assert(result.failures.includes('ELEVEN_DISTINCT_ASSIGNMENTS_REQUIRED')); assert.equal(result.metrics?.participants, 10); assert(f.calls.includes('stop-preserving-unsaved'));
+});
+
+test('unknown evaluator freeze preserves finite evidence failure while runner retains its original profile', async () => {
+  for (const target of [11, 50] as const) {
+    const f = setup(target); f.options.observer = { ...f.observer, readFreeze: async () => { throw new Error('private missing freeze'); } };
+    const result = await runBenchmark(f.manifest, f.options);
+    assert.deepEqual(result.failures, ['AUTHORITATIVE_EVIDENCE_UNAVAILABLE_OR_INVALID']); assert.equal(result.manifestDigest, f.freeze.digest);
+    assert.equal('targetSessions' in result ? result.targetSessions : 50, target); assert.equal(result.metrics, undefined);
+  }
 });

@@ -18,6 +18,13 @@ The guest relay cannot proxy arbitrary URLs or expose supervisor routes. Provide
 
 After the complete runtime process boundary stops, the supervisor captures conversation, workspace and browser state. It uploads a bounded manifest and ordered chunks over its verified mTLS connection. The control checks the exact lease, deployment pins and checkpoint barrier, validates the snapshot, completes restic backup and verification, and persists the resulting receipt before acknowledging capture. Authority callbacks then commit the checkpoint and turn or suspension. An acknowledgment loss never permits replaying a turn or destroying an uncommitted worker.
 
+Trusted control configuration can set `limits.checkpointUploads` (under
+`settings.limits` in sealed bootstrap) to an integer from 1 to 1,000. Omission
+preserves the default of eight concurrent uploads. The 11-session test explicitly
+sets 11; this does not increase the aggregate 4 GiB staging limit, upload lifetime,
+per-checkpoint limits or backup concurrency. A rejected upload leaves the worker
+and its uncommitted state intact; it does not trigger a replay.
+
 Before each transfer POST, the worker refreshes attestation when the remaining identity lifetime is below the request window: the smaller of the configured request timeout and identity lifetime, minus 1,000 milliseconds, with a 1,000-millisecond minimum. It rechecks the lease after refresh and never repeats a POST after a lost acknowledgment or cancellation. This avoids starting a commit on an almost-expired identity; it does not extend the configured request or identity limits (30 and 60 seconds by default), or the backup deadline. A backup that exceeds the transfer request limit still leaves an uncertain capture requiring preservation and reconciliation.
 
 A fresh worker downloads only the exact committed checkpoint assigned at enrollment. Source and checkpoint protocols transfer bytes and metadata, never local filesystem paths. If primary checkpoint storage is missing, the control rehydrates it from its trusted backup receipt before serving it. Terminal deletion aborts and settles the affected thread's transfers before purging its primary and backup copies; other threads need not finish first.
@@ -41,5 +48,7 @@ Run it with the local immutable runtime image ID:
 ```bash
 node tests/services/platform.integration.ts sha256:YOUR_LOCAL_RUNTIME_IMAGE_ID
 ```
+
+Appending `--sessions=11` runs the current simulation with 12 disposable workers, 11 upload slots and three backup slots. All 11 admitted turns must overlap and complete before one fresh-worker continuation. This mode has passed locally; the same synthetic-service limitations apply.
 
 The script removes its own containers, networks and test certificates and saves sanitized evidence beneath the ignored `.research/` directory. Phala bootstrap, TLS issuance, encrypted environment updates and real inference remain separate live checks.

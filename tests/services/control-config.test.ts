@@ -72,3 +72,19 @@ test('optional GitHub provenance credential requires a private canonical control
     assert.throws(() => validateControlConfiguration(raw, '/private/control.json'), { code: 'CONTROL_PATH' });
   }
 });
+
+test('manual control upload capacity is explicit, bounded and absent by default', () => {
+  const legacy = config(), baseline = validateControlConfiguration(legacy, '/private/control.json');
+  assert.equal(Object.hasOwn(baseline.limits, 'checkpointUploads'), false);
+  for (const limit of [1, 11, 1000]) {
+    const raw = config(); raw.limits.checkpointUploads = limit;
+    const validated = validateControlConfiguration(raw, '/private/control.json');
+    assert.equal(validated.limits.checkpointUploads, limit);
+    delete validated.limits.checkpointUploads;
+    assert.deepEqual(validated, baseline);
+  }
+  for (const value of [undefined, null, 0, -1, 1.5, NaN, Infinity, '11', 1001]) {
+    const raw = config(); Object.assign(raw.limits, { checkpointUploads: value });
+    assert.throws(() => validateControlConfiguration(raw, '/private/control.json'), { code: 'INVALID_LIMIT' });
+  }
+});

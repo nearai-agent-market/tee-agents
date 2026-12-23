@@ -1,9 +1,9 @@
 import type { Clock } from '../core/contracts.ts';
 import { systemClock } from '../core/contracts.ts';
 import { evaluateBenchmark } from './evaluate.ts';
-import { freezeManifest, isCount } from './manifest.ts';
+import { benchmarkResultProfile, freezeManifest, isCount } from './manifest.ts';
 import type { ManifestAuthority } from './manifest.ts';
-import type { BenchmarkManifest, BenchmarkObserver, BenchmarkResult, FrozenManifest } from './types.ts';
+import type { BenchmarkManifest, BenchmarkObserver, BenchmarkResult, BenchmarkStageTarget, FrozenManifest } from './types.ts';
 
 export interface BenchmarkRunGuard { signal: AbortSignal; assertAdmission(): Promise<void> }
 export interface BenchmarkDriver {
@@ -13,7 +13,7 @@ export interface BenchmarkDriver {
   /** Current incurred plus outstanding cost exposure, including preserved/quarantined compute. */
   budgetExposure(runId: string, signal: AbortSignal): Promise<{ observedAt: number; currency: 'USD'; totalMicros: number; liveCvms: number }>;
   /** Each side effect must recheck guard; it may not invent sleep to create active overlap. */
-  runStage(freeze: FrozenManifest, target: 1 | 5 | 10 | 25 | 50, guard: BenchmarkRunGuard): Promise<void>;
+  runStage(freeze: FrozenManifest, target: BenchmarkStageTarget, guard: BenchmarkRunGuard): Promise<void>;
   runRecovery(freeze: FrozenManifest, distinctRestores: 1, guard: BenchmarkRunGuard): Promise<void>;
   /** Fence new work and resolve after managed work quiesces. Never delete unsaved state. */
   stopWork(runId: string, options: { preserveUnsaved: true; reason: string }): Promise<void>;
@@ -71,6 +71,10 @@ export async function runBenchmark(value: unknown, options: {
     await assertAdmission();
     await Promise.race([options.driver.finishRun(manifest.runId, 'completed'), interrupted]);
     const result = await Promise.race([evaluateBenchmark(options.observer, manifest.runId), interrupted]);
+    const profile = benchmarkResultProfile(manifest);
+    if ((result.status === 'passed' || result.manifestDigest !== undefined) && (result.manifestDigest !== freeze.digest || result.schema !== profile.schema || (profile.schema === 'tee-agents/benchmark-result/v3' && (result.schema !== profile.schema || result.targetSessions !== profile.targetSessions)))) {
+      failure = 'BENCHMARK_RESULT_BINDING'; throw new Error('Benchmark evidence belongs to another frozen profile.');
+    }
     if (result.status === 'failed') {
       evaluationFailure = result; failure ??= 'BENCHMARK_EVIDENCE_FAILED';
       throw new Error('Benchmark evidence failed acceptance.');
@@ -85,7 +89,7 @@ export async function runBenchmark(value: unknown, options: {
       try { await options.driver.stopWork(manifest.runId, { preserveUnsaved: true, reason: failure }); } catch { cleanupFailed = true; }
     }
     try { await options.driver.finishRun(manifest.runId, 'failed'); } catch { cleanupFailed = true; }
-    return { schema: 'tee-agents/benchmark-result/v2', runId: manifest.runId, manifestDigest: freeze.digest, status: 'failed',
+    return { ...benchmarkResultProfile(manifest), runId: manifest.runId, manifestDigest: freeze.digest, status: 'failed',
       ...(evaluationFailure?.metrics ? { metrics: evaluationFailure.metrics } : {}),
       failures: [...(evaluationFailure?.failures ?? [failure]), ...(cleanupFailed ? ['BENCHMARK_QUIESCENCE_OR_RECORDING_FAILED'] : [])] };
   } finally {

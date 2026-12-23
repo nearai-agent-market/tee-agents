@@ -21,7 +21,7 @@ python3 scripts/scan-publication.py
 | Phala/pool/TLS tests | SDK request contracts, bounded allocation, TLS identity checks with synthetic verifier fixtures | Real CVM measurements or attestation |
 | NEAR gateway tests | Strict configuration, bounded verified-output release and failure handling | Live confidential model availability or provider quota |
 | Market tests | Scoped MCP routing, artifact handles, mutation reconciliation | Real Market assignments or end-to-end live Market compatibility |
-| Benchmark evaluator tests | Rejects insufficient, overlapping, forged or local-only readiness evidence | A 50-session deployment |
+| Benchmark evaluator tests | Rejects insufficient, overlapping, forged or local-only readiness evidence for the frozen target | An 11- or 50-session deployment |
 
 ## Service image import regression
 
@@ -69,6 +69,13 @@ node tests/services/platform.integration.ts \
 
 This exercises the assembled control and guest services over real TLS/mTLS, source and checkpoint HTTP transfers, SQLite, Docker/OpenCode and actual restic. Two threads run concurrently and one continues on a fresh worker with prior conversation and files. Only attestation, inference and the cloud provider are synthetic. See [service composition](docs/engineering/service-composition.md) for boundaries and limits. It creates and cleans up only its own local fixtures; it makes no cloud call and cannot establish live TEE, network isolation or 50-session readiness.
 
+For the current 11-session local simulation, append `--sessions=11` to the same
+command. This prepares 12 disposable workers, requires all 11 admitted turns to
+overlap and complete, then verifies one fresh-worker continuation with prior
+conversation and files. It explicitly sets eleven checkpoint upload slots and three concurrent backup slots, retaining the
+same operation deadlines. This simulation does not establish live TEE or
+successful-work overlap under the benchmark contract.
+
 ## Actual browser MCP integration
 
 ```bash
@@ -98,4 +105,4 @@ This exercises actual SeaweedFS and restic through a locally verified HTTPS fixt
 
 ## Live acceptance
 
-Live acceptance is a short functional check of 50 genuinely concurrent sessions and one fresh-worker recovery preserving conversation and files; it requires no endurance run. Live cloud execution is separate and must use the reviewed deployment, explicit budget/quota and trusted observer. Record genuine verified receipts; do not mark a synthetic run as production-ready. Follow [production readiness](docs/operations/production-readiness.md). Never publish prompts, source, reports, access tokens or raw confidential state in acceptance artifacts.
+The current live acceptance target is a short functional check of 11 genuinely concurrent sessions and one fresh-worker recovery preserving conversation and files; it requires no endurance run. Use the explicit v3 benchmark profile for 11. The original v2 profile remains fixed at 50 and is deferred; neither profile may reinterpret the other's evidence. Live cloud execution is separate and must use the reviewed deployment, explicit budget/quota and trusted observer. Record genuine verified receipts; do not mark a synthetic run as production-ready. Follow [production readiness](docs/operations/production-readiness.md). Never publish prompts, source, reports, access tokens or raw confidential state in acceptance artifacts.

@@ -1,4 +1,4 @@
-import { isCount, isDigest, isId, manifestDigest, validateManifest } from './manifest.ts';
+import { benchmarkResultProfile, benchmarkTargetSessions, isCount, isDigest, isId, manifestDigest, validateManifest } from './manifest.ts';
 import type { ActivityObservation, BenchmarkObserver, BenchmarkResult, Evidence, ObservedRun, Scope, SessionObservation, WorkObservation } from './types.ts';
 
 const sameScope = (a: Scope, b: Scope) => a.tenantId === b.tenantId && a.threadId === b.threadId && a.assignmentId === b.assignmentId;
@@ -19,11 +19,13 @@ function boundedArrays(run: ObservedRun): void {
 
 /** A benchmark verdict, not a blanket release/TEE claim. Only a privileged live observer can supply evidence. */
 export async function evaluateBenchmark(observer: BenchmarkObserver, runId: string): Promise<BenchmarkResult> {
-  const result: BenchmarkResult = { schema: 'tee-agents/benchmark-result/v2', runId: isId(runId) ? runId : 'invalid', status: 'failed', failures: [] };
+  let result: BenchmarkResult = { schema: 'tee-agents/benchmark-result/v2', runId: isId(runId) ? runId : 'invalid', status: 'failed', failures: [] };
   if (!isId(runId) || observer.mode !== 'live') { result.failures.push('LIVE_OBSERVER_REQUIRED'); return result; }
   const failures = new Set<string>(); const check = (condition: unknown, code: string): boolean => { if (!condition) failures.add(code); return Boolean(condition); };
   try {
     const freeze = await observer.readFreeze(runId); const manifest = validateManifest(freeze.manifest);
+    result = { ...result, ...benchmarkResultProfile(manifest) };
+    const target = benchmarkTargetSessions(manifest);
     result.manifestDigest = manifestDigest(manifest);
     check(manifest.runId === runId && freeze.digest === result.manifestDigest && isId(freeze.authorityRef) && isCount(freeze.frozenAt), 'MANIFEST_FREEZE_INVALID');
     const run = await observer.readRun(runId); boundedArrays(run);
@@ -41,7 +43,7 @@ export async function evaluateBenchmark(observer: BenchmarkObserver, runId: stri
     const workers = new Map(run.workers.map(w => [w.ref, w])); const work = new Map(run.work.map(w => [w.ref, w]));
     const sessions = new Map(run.sessions.map(s => [s.threadId, s])); const reports = new Map(run.reports.map(r => [r.ref, r]));
     const checkpoints = new Map(run.checkpoints.map(c => [c.ref, c]));
-    check(run.sessions.length === 50 && sessions.size === 50 && new Set(run.sessions.map(s => s.assignmentId)).size === 50, 'FIFTY_DISTINCT_ASSIGNMENTS_REQUIRED');
+    check(run.sessions.length === target && sessions.size === target && new Set(run.sessions.map(s => s.assignmentId)).size === target, target === 50 ? 'FIFTY_DISTINCT_ASSIGNMENTS_REQUIRED' : 'ELEVEN_DISTINCT_ASSIGNMENTS_REQUIRED');
     check(new Set(run.workers.map(w => w.workerId)).size === run.workers.length && new Set(run.workers.map(w => w.cvmId)).size === run.workers.length, 'WORKER_CVM_REUSE');
     for (const worker of run.workers) {
       check(scopeValid(worker) && worker.source === 'phala-admission' && worker.provider === 'phala' && isId(worker.workerId) && isId(worker.cvmId) && isCount(worker.generation) && worker.generation > 0, 'PHALA_WORKER_REQUIRED');
@@ -106,13 +108,13 @@ export async function evaluateBenchmark(observer: BenchmarkObserver, runId: stri
       }
       return false;
     }
-    check(run.stages.length === 5 && JSON.stringify(run.stages.map(s => s.target)) === JSON.stringify(manifest.stages), 'ORDERED_RAMP_REQUIRED');
+    check(run.stages.length === manifest.stages.length && JSON.stringify(run.stages.map(s => s.target)) === JSON.stringify(manifest.stages), 'ORDERED_RAMP_REQUIRED');
     let previousEnd = run.startedAt; let commonActiveMs = 0;
-    const cohort = run.stages.find(stage => stage.target === 50);
+    const cohort = run.stages.find(stage => stage.target === target);
     for (const stage of run.stages) {
       check(stage.source === 'benchmark-observer' && withinRun(stage.startedAt) && withinRun(stage.endedAt) && stage.startedAt >= previousEnd && stage.endedAt > stage.startedAt, 'RAMP_TIMING_INVALID'); previousEnd = stage.endedAt;
       check(stage.threadIds.length === stage.target && new Set(stage.threadIds).size === stage.target && stage.threadIds.every(id => sessions.has(id)), 'RAMP_PARTICIPANTS_INVALID');
-      const minimum = stage.target === 50 ? manifest.commonActiveMs : 1000;
+      const minimum = stage.target === target ? manifest.commonActiveMs : 1000;
       check(stage.endedAt - stage.startedAt >= minimum, 'RAMP_DURATION_TOO_SHORT');
       const participants = stage.threadIds.map(id => sessions.get(id)).filter((s): s is SessionObservation => Boolean(s));
       const active = participants.length === stage.target && participants.every(s => activeCoverage(s, stage.startedAt, stage.endedAt));
@@ -120,7 +122,7 @@ export async function evaluateBenchmark(observer: BenchmarkObserver, runId: stri
       check(run.work.every(item => stage.threadIds.includes(item.threadId) || item.startedAt >= item.endedAt || item.startedAt >= stage.endedAt || item.endedAt <= stage.startedAt), 'RAMP_CONCURRENCY_EXCEEDED');
       const workerRefs = participants.map(s => s.samples.find(x => x.at >= stage.startedAt)?.workerRef);
       check(new Set(workerRefs).size === stage.target, 'EXCLUSIVE_CONCURRENT_WORKERS_REQUIRED');
-      if (stage.target === 50 && active) commonActiveMs = stage.endedAt - stage.startedAt;
+      if (stage.target === target && active) commonActiveMs = stage.endedAt - stage.startedAt;
     }
     for (const report of run.reports) check(report.source === 'fixture-validator' && scopeValid(report) && report.verdict === 'passed' && report.packageDigest === manifest.packageDigest && report.fixtureSetDigest === manifest.fixtureSetDigest && report.rubricDigest === manifest.rubricDigest && isDigest(report.reportDigest) && isCount(report.bytes) && report.bytes > 0 && report.bytes <= manifest.limits.reportBytesPerSession && withinRun(report.validatedAt), 'REPORT_VALIDATION_REQUIRED');
     for (const checkpoint of run.checkpoints) {
@@ -163,12 +165,12 @@ export async function evaluateBenchmark(observer: BenchmarkObserver, runId: stri
       } else { check(allocation.mode === 'cold', 'ALLOCATION_KIND_INVALID'); cold.push(allocation.commandUsableAt - allocation.requestedAt); }
     }
     const warmP95 = p95(warm);
-    check(warm.length === 50 && run.sessions.every(s => warmThreads.has(s.threadId)) && warmP95 !== null && warmP95 < 5000, 'WARM_P95_TARGET_FAILED');
-    check(warmCohortRequests.length === 50 && Math.max(...warmCohortRequests) - Math.min(...warmCohortRequests) <= manifest.warmRequestWindowMs, 'WARM_CONCURRENT_COHORT_REQUIRED');
+    check(warm.length === target && run.sessions.every(s => warmThreads.has(s.threadId)) && warmP95 !== null && warmP95 < 5000, 'WARM_P95_TARGET_FAILED');
+    check(warmCohortRequests.length === target && Math.max(...warmCohortRequests) - Math.min(...warmCohortRequests) <= manifest.warmRequestWindowMs, 'WARM_CONCURRENT_COHORT_REQUIRED');
     const resources = run.resources;
     check(resources.source === 'resource-observer' && isCount(resources.observedAt) && resources.observedAt >= run.endedAt && resources.observedAt <= run.endedAt + manifest.observationWindowMs && resources.currency === manifest.budget.currency && isCount(resources.totalCostMicros) && resources.totalCostMicros < manifest.budget.maximumMicros, 'BUDGET_EVIDENCE_OR_LIMIT');
-    check(isCount(resources.peakLiveCvms) && resources.peakLiveCvms >= 50 && resources.peakLiveCvms <= manifest.limits.peakLiveCvms, 'CVM_RESOURCE_LIMIT');
-    check(resources.sessions.length === 50 && new Set(resources.sessions.map(r => r.threadId)).size === 50, 'SESSION_RESOURCE_EVIDENCE_REQUIRED');
+    check(isCount(resources.peakLiveCvms) && resources.peakLiveCvms >= target && resources.peakLiveCvms <= manifest.limits.peakLiveCvms, 'CVM_RESOURCE_LIMIT');
+    check(resources.sessions.length === target && new Set(resources.sessions.map(r => r.threadId)).size === target, 'SESSION_RESOURCE_EVIDENCE_REQUIRED');
     for (const usage of resources.sessions) {
       const session = sessions.get(usage.threadId); const inference = run.work.filter(w => w.threadId === usage.threadId && w.kind === 'inference');
       check(session && [usage.inputTokens, usage.outputTokens, usage.inferenceRequests, usage.cpuMs, usage.peakResidentBytes, usage.storageBytes].every(isCount), 'SESSION_RESOURCE_EVIDENCE_REQUIRED');
