@@ -36,9 +36,11 @@ node tests/services/image-import.integration.ts CONTROL_IMAGE_ID SUPERVISOR_IMAG
 ```
 
 Supply exact local `sha256:` image IDs. This checks actual Node 24.22.1, UID1000,
-readable root-owned source and package files, and imports the sealed control/worker
-modules in containers with no network, no mounts, a read-only filesystem and all
-capabilities dropped. It never invokes a service entrypoint or reads credentials.
+readable root-owned source and package files, and imports the sealed control module
+and worker composition/configuration modules in containers with no network, no
+mounts, a read-only filesystem and all capabilities dropped. It also checks the
+executable worker entrypoints with `node --check`, without running their code.
+It never invokes a service entrypoint or reads credentials.
 Version/config inspection alone is insufficient: inaccessible source directories
 can pass those checks but prevent the service from loading. This is a local image
 check, not evidence of live TEE readiness.

@@ -28,6 +28,7 @@ const probe = `
 import assert from 'node:assert/strict';
 import { access, lstat, readdir } from 'node:fs/promises';
 import { constants } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 assert.equal(process.version, 'v24.22.1');
 assert.equal(process.getuid(), 1000);
 let files = 0;
@@ -44,8 +45,13 @@ async function check(p) {
   }
 }
 await check('src'); await check('package.json'); await check('package-lock.json');
-await Promise.all([import('./src/services/control-env.ts'), import('./src/services/worker-env.ts')]);
-console.log(JSON.stringify({ node: process.version, uid: process.getuid(), files, imports: true, rootOwned: true, agentWritable: false }));
+for (const entrypoint of ['src/services/worker-env.ts', 'src/services/worker-main.ts']) {
+  execFileSync(process.execPath, ['--check', entrypoint], { timeout: 10000, maxBuffer: 65536, stdio: 'pipe' });
+}
+// worker-env.ts/worker-main.ts are executable entrypoints. Import only the
+// worker composition/configuration modules, which have no startup side effects.
+await Promise.all([import('./src/services/control-env.ts'), import('./src/services/worker-bootstrap.ts'), import('./src/services/worker-config.ts')]);
+console.log(JSON.stringify({ node: process.version, uid: process.getuid(), files, imports: true, entrypointsSyntaxChecked: true, rootOwned: true, agentWritable: false }));
 `;
 const results: unknown[] = [];
 let stage = 'inspect';
@@ -69,6 +75,7 @@ try {
       ])) as Record<string, unknown>;
       assert.equal(observed.node, 'v24.22.1'); assert.equal(observed.uid, 1000);
       assert.equal(observed.imports, true); assert.equal(observed.rootOwned, true); assert.equal(observed.agentWritable, false);
+      assert.equal(observed.entrypointsSyntaxChecked, true);
       assert(Number.isSafeInteger(observed.files) && (observed.files as number) > 0);
       results.push({ role: index === 0 ? 'control' : 'supervisor', imageId: image, ...observed });
     } finally {
