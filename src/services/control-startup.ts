@@ -181,7 +181,7 @@ export async function startControl(configPath: string, receipt?: ControlBootstra
     service = progress.construct(() => createControlBootstrap({ store, auth, content: new ThreadContentStore(config.paths.content, config.limits.contentBytes), registry: new PackageRegistry(config.paths.packages, release.imageDigest), files: new FileCheckpointStore(config.paths.checkpoints, { limits: config.limits.checkpoint }), backups, stagingDirectory: config.paths.transferStaging,
       ...(bootstrapReceipt === undefined ? {} : { bootstrapReceipt }),
       ...(operatorAuth === undefined ? {} : { operator: { auth: operatorAuth, journal: provisionJournal, template: phalaTemplate as unknown as PhalaTemplate,
-        assignments: createOperatorAssignmentHandler({ auth: operatorAuth, store, policy: assignments }) } }),
+        assignments: createOperatorAssignmentHandler({ auth: operatorAuth, store, policy: assignments }), messageReceipts: durable } }),
       provider, pool: initializedPool, refreshInventory: async () => { const result = await inventory.observe(lifetime.signal); invariant(result.complete, 'POOL_INVENTORY_UNKNOWN', 'Complete account inventory is required before provisioning.'); },
       release, readiness, identity: { cert: certificate, key }, certificatePath: config.certificatePath, dstackEndpoint: config.dstackEndpoint, modelProfiles: new Set(Object.keys(profiles)), inference: inferenceHandler, market: market.handler,
       removeGatewayState: scope => durable.removeThread(scope), onError, schedulerIntervalMs: config.schedulerIntervalMs, idleTimeoutMs: config.idleTimeoutMs, requestTimeoutMs: config.requestTimeoutMs,

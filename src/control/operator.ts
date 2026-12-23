@@ -156,7 +156,7 @@ export class OperatorPoolService {
 }
 
 /** This handler is mounted only on the trusted TLS listener, never on a worker relay. */
-export function createOperatorHandler(options: { auth: OperatorAuthenticator; pool: OperatorPoolService; assignments?: RequestListener; checkpoints?: RequestListener; effects?: RequestListener }): RequestListener {
+export function createOperatorHandler(options: { auth: OperatorAuthenticator; pool: OperatorPoolService; assignments?: RequestListener; checkpoints?: RequestListener; effects?: RequestListener; messageReceipt?: RequestListener }): RequestListener {
   return (request, response) => {
     void (async () => {
       options.auth.authenticate(request.headers.authorization);
@@ -172,6 +172,10 @@ export function createOperatorHandler(options: { auth: OperatorAuthenticator; po
       if (url.pathname === '/v1/operator/effects/observe') {
         invariant(options.effects, 'OPERATOR_UNAVAILABLE', 'Operator effects observation is unavailable.', 503);
         return options.effects(request, response);
+      }
+      if (url.pathname === '/v1/operator/effects/message-receipt') {
+        invariant(options.messageReceipt, 'OPERATOR_UNAVAILABLE', 'Operator message receipt observation is unavailable.', 503);
+        return options.messageReceipt(request, response);
       }
       invariant(!request.headers['transfer-encoding'] && (request.headers['content-length'] === undefined || request.headers['content-length'] === '0'), 'INVALID_REQUEST', 'Pool operator requests cannot carry a body.', 400);
       let output: unknown, status = 200;

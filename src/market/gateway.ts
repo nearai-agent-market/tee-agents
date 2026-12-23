@@ -4,6 +4,7 @@ import { LOCAL_TOOLS } from './catalog.ts';
 import { discoverMarket, validateSchemaValue } from './discovery.ts';
 import { MarketError, marketRequire, marketSignal, record, safeMarketError } from './errors.ts';
 import { toolPayload } from './transport.ts';
+import { validateMessageReceipt } from './message-receipt.ts';
 import type { ArtifactRecord, MarketContext, MarketDependencies, MarketLimits, MarketScope, MarketTool, McpTool } from './types.ts';
 
 const STATUSES = ['in_progress', 'submitted', 'accepted', 'cancelled', 'disputed', 'dispute_resolved'];
@@ -38,13 +39,9 @@ function messageReceipt(context: MarketContext, body: unknown, payload: unknown)
   // The worker MCP returns the created AssignmentMessage, with a UUID identity
   // and a UTC timestamp. Validate the acknowledgment before making it durable;
   // account/sender metadata and the accepted body never enter the receipt.
-  marketRequire(typeof payload.messageId === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(payload.messageId)
-    && payload.id === undefined && acceptedBody !== null && acceptedBody.length > 0 && payload.body === acceptedBody
-    && payload.origin === 'direct' && identifier(payload.senderAgentId)
-    && typeof payload.createdAt === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/.test(payload.createdAt)
-    && Number.isFinite(Date.parse(payload.createdAt)), 'MARKET_COMPATIBILITY');
-  marketRequire(new Date(payload.createdAt).toISOString().slice(0, 19) === payload.createdAt.slice(0, 19), 'MARKET_COMPATIBILITY');
-  return { recorded: true, messageId: payload.messageId, assignmentId: context.assignmentId, createdAt: payload.createdAt };
+  marketRequire(payload.id === undefined && acceptedBody !== null && acceptedBody.length > 0 && payload.body === acceptedBody
+    && payload.origin === 'direct' && identifier(payload.senderAgentId), 'MARKET_COMPATIBILITY');
+  return validateMessageReceipt({ recorded: true, messageId: payload.messageId, assignmentId: context.assignmentId, createdAt: payload.createdAt }, context.assignmentId);
 }
 
 export class MarketGateway {

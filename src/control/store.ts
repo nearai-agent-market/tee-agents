@@ -575,6 +575,28 @@ export class ControlStore {
       return { epoch: this.authority.epoch, tombstoned: this.authority.contains(scope), threadStatus: thread.status, binding, generation, effects };
     });
   }
+  /** Receipt observation requires current active authority; it never creates or reopens a lease. */
+  observeMessageReceipt(scope: ThreadScope, assignmentId: string, generation: number, effectId: string) {
+    identifier(assignmentId); identifier(effectId);
+    invariant(Number.isSafeInteger(generation) && generation > 0, 'INVALID_REQUEST', 'A current active generation is required.', 400);
+    return this.tx(() => {
+      const thread = this.mutable(scope), binding = this.assignmentBinding(scope);
+      invariant(binding && binding.assignmentId === assignmentId && binding.deploymentId === thread.deploymentId && this.assignmentFor(scope) === assignmentId,
+        'ASSIGNMENT_MISMATCH', 'The exact approved assignment binding is required.', 409);
+      invariant(thread.generation === generation && thread.status === 'active', 'MESSAGE_RECEIPT_AUTHORITY_CHANGED', 'Message receipt observation requires the current active assignment.', 409);
+      const lease = this.currentLease(scope);
+      invariant(lease && lease.generation === generation && thread.workerId === lease.workerId && this.workerStatus(lease.workerId) === 'leased',
+        'MESSAGE_RECEIPT_AUTHORITY_CHANGED', 'Message receipt observation requires a valid active worker lease.', 409);
+      this.assertWorkerBinding(lease);
+      const effect = this.one('SELECT id,assignment,kind,status FROM outbox WHERE tenant=? AND thread=? AND id=?', scope.tenantId, scope.threadId, effectId);
+      invariant(effect, 'NOT_FOUND', 'Message effect is unavailable.', 404);
+      invariant(effect.assignment === assignmentId && effect.kind === 'market_send_message' && effect.status === 'completed',
+        'MESSAGE_RECEIPT_UNAVAILABLE', 'Only a completed scoped message effect has an observable receipt.', 409);
+      // Renewal may extend expiry while preserving authority. Every observation
+      // independently verifies current expiry, but compares only lease identity.
+      return { binding, epoch: this.authority.epoch, generation, workerId: lease.workerId, effect: { id: effectId, assignmentId, kind: effect.kind, status: effect.status } };
+    });
+  }
   /** Trusted reconciler only: proof references a durable authoritative upstream observation. */
   reconcileOutbox(lease: Lease, id: string, proofRef: string, outcome: 'completed' | 'cancelled'): void {
     identifier(proofRef);

@@ -21,6 +21,7 @@ import { channelReportData } from '../../src/providers/attestation.ts';
 import { connectVerifiedDestination } from '../../src/providers/channel.ts';
 import { assertControlBootstrapHealth, type ControlBootstrapReceipt } from '../../src/services/control-health.ts';
 import { OperatorAuthenticator } from '../../src/control/operator.ts';
+import { GatewayRecords } from '../../src/services/gateway-records.ts';
 import { FileProvisionJournal, type PhalaTemplate } from '../../src/providers/phala.ts';
 import type { CheckpointRef } from '../../src/core/contracts.ts';
 import { release, verdict } from '../pool/fixtures.ts';
@@ -77,10 +78,15 @@ async function fixture(t: TestContext, options: { beforeInventory?: () => Promis
   const booting = await store.pool.update(intent.id, intent.revision, { state: 'booting', workerId: 'cvm-test' }); assert(booting);
   const proof = await ReadinessProof.verify({ workerId: 'cvm-test', status: 'running', appId: 'aa'.repeat(20), instanceId: 'ee'.repeat(20), origin: workerOrigin }, release, { verifierOrigin, ca: workerCert }, AbortSignal.timeout(10_000));
   assert(await store.pool.markReady(booting.id, booting.revision, proof));
+  if (options.operator) store.bindApprovedAssignment(scope, scope.deploymentId, { ...built.version, tenantId: 'tenant', assignmentId: 'receipt-assignment', approvalId: 'receipt-approval', approvalDigest: 'sha256:' + '22'.repeat(32), expiresAt: Date.now() + 60_000 });
   const lease = store.allocate(scope);
+  const records = new GatewayRecords({ path: join(directory, 'gateway.db'), maxRecordBytes: 16384, maxThreadBytes: 65536,
+    assertScope(value) { assert(!store.authority.contains(value)); store.getThread(value); if (value.assignmentId !== undefined) assert.equal(store.assignmentFor(value), value.assignmentId); },
+    assertDeleted() { throw new Error('No gateway deletion in this fixture.'); },
+  });
   const template: PhalaTemplate = { namePrefix: 'bootstrap-test', dockerCompose: 'services:\n  supervisor:\n    image: synthetic@sha256:' + '11'.repeat(32), instanceType: 'tdx.medium', osImage: 'dstack-0.6.7', approvedOsImageHash: release.osImageHash, approvedComposeHash: release.composeHash, diskSizeGb: 20, kms: 'phala' };
   const control = createControlBootstrap({ store, content, registry, files, backups, stagingDirectory: join(directory, 'staging'),
-    ...(options.operator ? { operator: { auth: new OperatorAuthenticator(operatorToken, [tenantToken, foreignToken]), journal: new FileProvisionJournal(join(directory, 'provision')), template } } : {}),
+    ...(options.operator ? { operator: { auth: new OperatorAuthenticator(operatorToken, [tenantToken, foreignToken]), journal: new FileProvisionJournal(join(directory, 'provision')), template, messageReceipts: records } } : {}),
     ...(options.bootstrapReceipt === undefined ? {} : { bootstrapReceipt: options.bootstrapReceipt }),
     auth: new TenantAuthenticator([{ tenantId: 'tenant', token: tenantToken }, { tenantId: 'foreign', token: foreignToken }]),
     provider: { mode: 'phala', provision: async () => { throw new Error('No synthetic provisioning expected'); }, destroy: async workerId => { events.push('destroy'); destroyed.push(workerId); } },
@@ -95,7 +101,7 @@ async function fixture(t: TestContext, options: { beforeInventory?: () => Promis
   t.after(async () => {
     await control.close();
     for (const server of [worker, verifier]) { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
-    store.close(); await rm(directory, { recursive: true, force: true });
+    records.close(); store.close(); await rm(directory, { recursive: true, force: true });
   });
   const connection = { origin, verifierOrigin, ca: cert, clientIdentity: { cert: workerCert, key: workerKey }, policy: { releases: [{ appId: 'aa'.repeat(20), composeHash: release.composeHash, osImageHash: release.osImageHash, keyProviderId: release.keyProviderId, minimumAppEpoch: release.minimumAppEpoch }], expectedInstanceId: 'ee'.repeat(20), allowedAdvisoryIds: [] } };
   async function request(route: string, input: { method?: string; body?: unknown; worker?: boolean; token?: string } = {}) {
@@ -105,7 +111,7 @@ async function fixture(t: TestContext, options: { beforeInventory?: () => Promis
       }); request.on('error', reject); request.end(input.body === undefined ? undefined : JSON.stringify(input.body));
     });
   }
-  return { directory, control, store, files, built, scope, lease, request, connection, events, destroyed, backupCommands, errors };
+  return { directory, control, store, records, files, built, scope, lease, request, connection, events, destroyed, backupCommands, errors };
 }
 
 test('assembled control routes API, scoped gateways and worker source while preserving tenant and TLS boundaries', async t => {
@@ -135,14 +141,23 @@ test('operator routes are optional and require their distinct credential on the 
     assert.equal((await f.request('/v1/operator/pool/drain', { ...(token ? { token } : {}), worker: true })).status, 401);
     assert.equal((await f.request('/v1/operator/checkpoints/observe', { ...(token ? { token } : {}), worker: true, body: {} })).status, 401);
     assert.equal((await f.request('/v1/operator/effects/observe', { ...(token ? { token } : {}), worker: true, body: {} })).status, 401);
+    assert.equal((await f.request('/v1/operator/effects/message-receipt', { ...(token ? { token } : {}), worker: true, body: {} })).status, 401);
   }
   assert.equal(f.events.includes('operator-drain'), false);
   assert.equal((await f.request('/v1/operator/checkpoints/observe', { token: operatorToken, body: {} })).body.error.code, 'INVALID_REQUEST');
   assert.equal((await f.request('/v1/operator/effects/observe', { token: operatorToken, body: {} })).body.error.code, 'INVALID_REQUEST');
+  assert.equal((await f.request('/v1/operator/effects/message-receipt', { token: operatorToken, body: {} })).body.error.code, 'INVALID_REQUEST');
   const observedScope = f.store.createThread('tenant', f.scope.deploymentId);
   f.store.bindApprovedAssignment(observedScope, observedScope.deploymentId, { ...f.built.version, tenantId: 'tenant', assignmentId: 'observed-assignment', approvalId: 'observed-approval', approvalDigest: 'sha256:' + '11'.repeat(32), expiresAt: Date.now() + 60_000 });
   const observation = await f.request('/v1/operator/effects/observe', { token: operatorToken, body: { tenantId: 'tenant', threadId: observedScope.threadId, assignmentId: 'observed-assignment', generation: 0 } });
   assert.equal(observation.status, 200); assert.equal(observation.body.schema, 'tee-agents/operator-effects@1'); assert.equal(observation.body.complete, true); assert.deepEqual(observation.body.effects, []);
+  // Receipt observation needs the existing active lease, not merely an effects scope.
+  const effect = f.store.prepareOutbox(f.lease, 'market_send_message', 'receipt-key', 'private-payload-ref');
+  f.store.transitionOutbox(f.lease, effect.id, 'sending');
+  const receipt = { recorded: true, messageId: '00000000-0000-4000-8000-000000000001', assignmentId: 'receipt-assignment', createdAt: '2026-12-22T00:00:00Z' };
+  await f.records.putResult({ ...f.scope, assignmentId: 'receipt-assignment' }, effect.id, receipt); f.store.transitionOutbox(f.lease, effect.id, 'completed');
+  const acknowledged = await f.request('/v1/operator/effects/message-receipt', { token: operatorToken, body: { tenantId: 'tenant', threadId: f.scope.threadId, assignmentId: 'receipt-assignment', generation: f.lease.generation, effectId: effect.id } });
+  assert.equal(acknowledged.status, 200); assert.equal(acknowledged.body.schema, 'tee-agents/operator-message-receipt@1'); assert.deepEqual(acknowledged.body.receipt, receipt);
   const drained = await f.request('/v1/operator/pool/drain', { token: operatorToken });
   assert.equal(drained.status, 202); assert.equal(drained.body.operationSettled, true);
   assert.equal(f.events.filter(value => value === 'operator-drain').length, 1); assert.equal((await f.store.pool.snapshot()).mode, 'draining');

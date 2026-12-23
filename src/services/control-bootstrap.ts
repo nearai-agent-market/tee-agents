@@ -25,6 +25,8 @@ import { validateControlBootstrapReceipt, type ControlBootstrapReceipt } from '.
 import { createOperatorHandler, OperatorPoolService, type OperatorAuthenticator } from '../control/operator.ts';
 import { createOperatorCheckpointHandler } from '../control/operator-checkpoints.ts';
 import { createOperatorEffectsHandler } from '../control/operator-effects.ts';
+import { createOperatorMessageReceiptHandler } from '../control/operator-message-receipt.ts';
+import type { DurableMarketRecords } from '../market/adapters.ts';
 import type { PhalaTemplate, ProvisionJournal } from '../providers/phala.ts';
 import { ControlInventoryRefresh } from './control-inventory.ts';
 
@@ -38,7 +40,7 @@ export interface ControlBootstrapOptions {
   stagingDirectory: string;
   provider: WorkerProvider;
   pool: Pick<WarmPoolController, 'tick' | 'close'>;
-  operator?: { auth: OperatorAuthenticator; journal: ProvisionJournal; template: PhalaTemplate; assignments?: RequestListener };
+  operator?: { auth: OperatorAuthenticator; journal: ProvisionJournal; template: PhalaTemplate; assignments?: RequestListener; messageReceipts?: Pick<DurableMarketRecords, 'getResult'> };
   /** Complete account inventory, including external CVMs, must be refreshed before provisioning. */
   refreshInventory(): Promise<void>;
   release: PoolRelease;
@@ -73,7 +75,9 @@ export function createControlBootstrap(options: ControlBootstrapOptions, atteste
     invariant('drainAndRetireUnused' in options.pool && typeof options.pool.drainAndRetireUnused === 'function', 'OPERATOR_CONFIG', 'Operator management requires an explicit pool retirement adapter.');
     const pool = new OperatorPoolService({ store: options.store, pool: options.pool as Pick<WarmPoolController, 'drainAndRetireUnused' | 'tick'>, journal: options.operator.journal, template: options.operator.template, release: options.release });
     operator = createOperatorHandler({ auth: options.operator.auth, pool, checkpoints: createOperatorCheckpointHandler({ auth: options.operator.auth, store: options.store, files: options.files, signal: lifetime.signal }),
-      effects: createOperatorEffectsHandler({ auth: options.operator.auth, store: options.store, signal: lifetime.signal }), ...(options.operator.assignments === undefined ? {} : { assignments: options.operator.assignments }) });
+      effects: createOperatorEffectsHandler({ auth: options.operator.auth, store: options.store, signal: lifetime.signal }),
+      ...(options.operator.messageReceipts === undefined ? {} : { messageReceipt: createOperatorMessageReceiptHandler({ auth: options.operator.auth, store: options.store, records: options.operator.messageReceipts, signal: lifetime.signal }) }),
+      ...(options.operator.assignments === undefined ? {} : { assignments: options.operator.assignments }) });
   }
   const { store, files } = options;
   const active = (lease: Lease): void => {
