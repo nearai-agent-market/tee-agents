@@ -295,3 +295,47 @@ its timer and cleanup service are inactive. Earlier retained disks were untouche
 The next diagnostic requirement is a bounded, attested worker startup status
 that distinguishes image loading, network probes and service initialization
 without publishing raw logs. No live session or recovery success is claimed.
+
+## Attested startup diagnostics and successful isolated worker
+
+Commit `b54e5d8` adds a separate startup listener after validated sealed input and
+TLS identity issuance. Its receipt-bound, finite status always returns HTTP 503;
+the normal readiness listener takes over only after runtime image, network and
+browser/tool checks pass. No raw command output is exposed, and failures do not
+automatically retry initialization. Local verification passed 1,009 tests with
+zero skips, type checking and build; hosted checks passed on the same commit.
+
+The fresh health-only run `d56d4927` used the new immutable supervisor image and
+the unchanged pinned agent runtime. It began at 11:55:45 UTC with a ten-minute
+total limit. VM boot completed at 11:57:28 UTC and sealed configuration delivery
+was accepted at 11:57:32 UTC. The observer verified the TLS/TEE channel and exact
+bootstrap receipt before recording image-loading status from 11:58:32 through
+12:02:41 UTC. Full readiness passed at 12:02:54 UTC, including the measured
+network denial probes and runtime/browser/tool checks.
+
+The driver immediately requested deletion. Its historical result reports
+`healthy` with cleanup pending because deletion was asynchronous; the subsequent
+read-only ownership check confirmed the exact worker absent and the cleanup
+ledger completed at 12:04:03 UTC. Both cleanup units are inactive. No assignment,
+inference call, checkpoint or Market mutation ran, and earlier retained disks
+were untouched. This successful run does not establish the cause of earlier
+startup failures or successful parallel sessions and recovery.
+
+## Follow-up eleven-worker startup attempt
+
+The next short live attempt used the same `b54e5d8` service images and existing
+runtime. Its controller passed verified bootstrap, but the original work cutoff
+arrived with twelve workers still booting and no admitted threads. Two successful
+vendor-attested diagnostic reads from one owned worker reported
+`runtime_image` / `starting`. These reads did not independently bind the sealed
+bootstrap receipt and are diagnostic evidence only. No terminal image-load error
+was captured, so this does not establish a root cause or a successful eleven-session run.
+
+All twelve unused workers, the controller and its temporary backup were confirmed
+absent through guarded cleanup. Cleanup timers were then stopped and verified
+inactive. The earlier eighteen retained stopped CVMs were unchanged.
+
+The runtime image measures 1.85 GB locally. It includes both the headless Chromium
+shell used by browser MCP and an unused full Chromium installation of about
+426 MiB. A smaller runtime is being checked locally before a separate immutable
+release and another bounded cloud attempt.
