@@ -71,7 +71,7 @@ try {
     { path: 'agent.yaml', content: Buffer.from(manifest).toString('base64'), executable: false },
     { path: 'AGENT.md', content: Buffer.from('PINNED_AGENT_INSTRUCTION_123: deterministic functional fixture.').toString('base64'), executable: false },
   ] });
-  const created = await request('/v1/threads', 'POST', { deploymentId: deployment.value.deploymentId });
+  const created = await request('/v1/threads', 'POST', { deploymentId: deployment.value.deploymentId }, 'create-thread');
   threadId = created.value.threadId as string;
   const scope = { tenantId: 'fixture', threadId };
   const route = `/v1/threads/${threadId}`;
