@@ -16,6 +16,11 @@ import type { ConnectionOptionsVerified } from '../../src/providers/channel.ts';
 import { FileCheckpointStore, type MutableRoot } from '../../src/storage/checkpoints.ts';
 import { CheckpointTransferService, RemoteCheckpointStore, type CheckpointTransferOptions } from '../../src/storage/transfer.ts';
 import { sameRpcLease } from '../../src/worker/rpc.ts';
+import { checkpointFailureDiagnostic } from '../../src/worker/checkpoint-diagnostics.ts';
+import { WorkerSupervisor } from '../../src/worker/supervisor.ts';
+import { ControlStore } from '../../src/control/store.ts';
+import { WorkerAuthorityService } from '../../src/control/worker-authority.ts';
+import { ThreadContentStore, ThreadLocks } from '../../src/control/content.ts';
 
 const version: RuntimeVersion = { packageDigest: `sha256:${'a'.repeat(64)}`, imageDigest: `sha256:${'b'.repeat(64)}`, runtimeVersion: '2.6.7', stateFormat: 1 };
 const policy: AttestationPolicy = { releases: [{ appId: 'aa'.repeat(20), composeHash: 'bb'.repeat(32), osImageHash: 'cc'.repeat(32), keyProviderId: 'dd'.repeat(32), minimumAppEpoch: 1 }], expectedInstanceId: 'ee'.repeat(20), allowedAdvisoryIds: [] };
@@ -95,6 +100,7 @@ async function fixture(t: TestContext, overrides: Partial<CheckpointTransferOpti
   return {
     directory, files, service, requests, backups, first, guard,
     get lease() { return lease; },
+    assign(value: Lease) { lease = value; },
     async client(localFiles = first.files, limits: Pick<ConnectionOptionsVerified, 'identityLifetimeMs' | 'requestTimeoutMs'> = {}) { const client = await RemoteCheckpointStore.connect({ files: localFiles, lease, connection: { origin, verifierOrigin, policy, ca: storage.cert, clientIdentity: identities.get(lease.workerId)!, ...limits } }); clients.push(client); return client; },
     async next(checkpoint: CheckpointRef) { approved = checkpoint; lease = { ...lease, workerId: 'worker-b', generation: 2 }; return local('worker-b'); },
     revoke() { live = false; }, terminal() { terminal = true; live = false; },
@@ -136,9 +142,59 @@ test('capture acknowledgement waits for independent durability and failed backup
 
 test('lost commit response never retries a mutation or reports successful capture', async t => {
   const f = await fixture(t); f.dropCommit(); const client = await f.client();
-  await assert.rejects(client.capture({ lease: f.lease, version, roots: f.first.roots, interrupted: false, guard: f.guard() }), { code: 'TRANSFER_UNCERTAIN' });
+  await assert.rejects(client.capture({ lease: f.lease, version, roots: f.first.roots, interrupted: false, guard: f.guard() }), error => {
+    assert.deepEqual(checkpointFailureDiagnostic('capture', error), { stage: 'capture', code: 'TRANSFER_UNCERTAIN', transfer: { action: 'commit', cause: 'ECONNRESET' } }); return true;
+  });
   assert.equal(f.requests.filter(request => request.path.endsWith('/commit')).length, 1);
   assert.equal(f.backups.length, 1);
+});
+
+test('real TLS commit timeout persists exact finite diagnostics without replay or deleting uncertain state', async t => {
+  const f = await fixture(t), entered = deferred(), release = deferred(), committed = deferred();
+  const options = { path: join(f.directory, 'control.db'), authorityDirectory: join(f.directory, 'authority'), mode: 'local' as const };
+  let store = new ControlStore(options);
+  store.registerReadyWorker({ workerId: 'worker-a', endpoint: 'http://127.0.0.1:1234', evidenceRef: 'synthetic', validUntil: Date.now() + 60_000, mode: 'local' });
+  const scope = store.createThread('tenant', store.createDeployment('tenant', version, 'package')), lease = store.allocate(scope);
+  f.assign(lease);
+  const message = store.acceptMessage(scope, 'request', version.packageDigest, 'private-input'); store.nextMessage(lease);
+  const authority = new WorkerAuthorityService({ store, content: new ThreadContentStore(join(f.directory, 'content')), locks: new ThreadLocks(), authenticateWorker: async () => lease.workerId, verifyBackup: async () => {} });
+  f.backupHook(async () => { entered.resolve(); await release.promise; });
+  const execute = f.service.execute.bind(f.service);
+  t.mock.method(f.service, 'execute', async (...args: Parameters<typeof execute>) => { try { return await execute(...args); } finally { if (args[0] === 'commit') committed.resolve(); } });
+  const client = await f.client(f.first.files, { requestTimeoutMs: 2000, identityLifetimeMs: 10_000 });
+  let destroys = 0, turns = 0, authoritativeCommits = 0;
+  const supervisor = new WorkerSupervisor({ lease, version, roots: f.first.roots,
+    guard: { signal: new AbortController().signal, assertActive: async () => { store.assertLease(lease); } },
+    runtime: { start: async () => {}, stop: async () => {}, quiesce: async () => {}, runTurn: async () => { turns++; store.recordOutput(lease, message.id, 'private-output'); } },
+    provider: { mode: 'local', provision: async () => ({ workerId: 'never' }), destroy: async () => { destroys++; } },
+    checkpoints: client,
+    lifecycle: {
+      turnSettled: async (lease, messageId, outcome) => { await authority.execute('turn-settled', { lease, messageId, ...outcome }, lease.workerId); },
+      beginCheckpoint: async lease => { await authority.execute('begin-checkpoint', { lease }, lease.workerId); },
+      checkpointFailed: async (lease, diagnostic) => { await authority.execute('checkpoint-failed', JSON.parse(JSON.stringify({ lease, diagnostic })), lease.workerId); },
+      commitCheckpoint: async () => { authoritativeCommits++; }, finishSuspend: async () => {}, recordWorkerDestroyed: async () => {},
+    },
+  });
+  try {
+    await supervisor.start();
+    const failed = assert.rejects(supervisor.runTurn(message.id, 'public fixture'), { code: 'TRANSFER_UNCERTAIN' });
+    await entered.promise; await failed;
+    const expected = { stage: 'capture', code: 'TRANSFER_UNCERTAIN', transfer: { action: 'commit', cause: 'timeout' } };
+    const observed = store.checkpointFailure(lease)!; assert.deepEqual(observed, { ...expected, recordedAt: observed.recordedAt });
+    assert.equal(supervisor.phase, 'quarantined'); assert.equal(store.workerStatus(lease.workerId), 'quarantined');
+    assert.equal(store.getThread(scope).needsCheckpoint, true); assert.equal(store.getThread(scope).checkpointId, null);
+    assert.equal(store.messages(scope)[0]?.status, 'awaiting_checkpoint');
+    assert.equal(authoritativeCommits, 0); assert.equal(destroys, 0); assert.equal(turns, 1);
+    assert.equal(f.requests.filter(request => request.path.endsWith('/commit')).length, 1);
+    assert.equal((await readdir(join(f.first.files.root, lease.tenantId, lease.threadId))).filter(name => !name.startsWith('.')).length, 1);
+    // The remote operation may still finish after its response deadline. This is
+    // retained uncertainty, never permission to replay or claim a checkpoint.
+    release.resolve(); await committed.promise; assert.equal(f.backups.length, 1);
+    store.close(); store = new ControlStore(options);
+    assert.deepEqual(store.checkpointFailure(lease), observed); assert.equal(store.getThread(scope).checkpointId, null);
+    await assert.rejects(supervisor.runTurn('another', 'no replay'), { code: 'WORKER_BUSY' });
+    assert.equal(turns, 1); assert.equal(destroys, 0);
+  } finally { release.resolve(); store.close(); }
 });
 
 /** Hold the initial POST response using real elapsed time. The old identity
@@ -176,7 +232,9 @@ test('a refreshed commit with lost acknowledgement or cancellation is never sent
     if (mode === 'lost-ack') f.dropCommit();
     else f.backupHook(async () => { entered.resolve(); await release.promise; });
     const client = await f.client(f.first.files, { identityLifetimeMs: 4000, requestTimeoutMs: 3500 });
-    const failed = assert.rejects(client.capture({ lease: f.lease, version, roots: f.first.roots, interrupted: false, guard }), { code: 'TRANSFER_UNCERTAIN' });
+    const failed = assert.rejects(client.capture({ lease: f.lease, version, roots: f.first.roots, interrupted: false, guard }), error => {
+      assert.deepEqual(checkpointFailureDiagnostic('capture', error), { stage: 'capture', code: 'TRANSFER_UNCERTAIN', transfer: { action: 'commit', cause: mode === 'cancel' ? 'cancelled' : 'ECONNRESET' } }); return true;
+    });
     try {
       if (mode === 'cancel') { await entered.promise; controller.abort(); }
       await failed;

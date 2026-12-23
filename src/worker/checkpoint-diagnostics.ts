@@ -1,4 +1,5 @@
 import { invariant } from '../core/errors.ts';
+import { checkpointTransferDiagnostic, validateCheckpointTransferDiagnostic, type CheckpointTransferDiagnostic } from '../storage/transfer-diagnostics.ts';
 
 export const checkpointFailureStages = ['begin', 'quiesce', 'capture', 'backup', 'commit', 'restart', 'suspend'] as const;
 export type CheckpointFailureStage = typeof checkpointFailureStages[number];
@@ -26,26 +27,39 @@ const codes = new Set([
   'EVIDENCE_EXPIRED', 'IDENTITY_EXPIRED', 'RESPONSE_TOO_LARGE',
   'EACCES', 'EPERM', 'EIO', 'ENOENT', 'ENOSPC', 'EDQUOT', 'EMFILE', 'ENFILE',
 ]);
-export interface CheckpointFailureDiagnostic { stage: CheckpointFailureStage; code: string }
+export interface CheckpointFailureDiagnostic { stage: CheckpointFailureStage; code: string; transfer?: CheckpointTransferDiagnostic }
 
 /** Local trusted stage, sanitized exception identity; unknown values reveal nothing. */
 export function checkpointFailureDiagnostic(stage: CheckpointFailureStage, error: unknown): CheckpointFailureDiagnostic {
   let code = 'UNKNOWN';
   try {
-    const candidate = error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
+    const candidate = error && typeof error === 'object' ? Object.getOwnPropertyDescriptor(error, 'code')?.value : undefined;
     if (typeof candidate === 'string' && codes.has(candidate)) code = candidate;
-    else if (error instanceof DOMException && error.name === 'TimeoutError') code = 'OPERATION_TIMEOUT';
-    else if (error instanceof DOMException && error.name === 'AbortError') code = 'OPERATION_CANCELLED';
+    else if (error instanceof DOMException) {
+      const name = Object.getOwnPropertyDescriptor(DOMException.prototype, 'name')!.get!.call(error);
+      if (name === 'TimeoutError') code = 'OPERATION_TIMEOUT';
+      else if (name === 'AbortError') code = 'OPERATION_CANCELLED';
+    }
   } catch { /* Exception getters are not trusted diagnostic data. */ }
-  return validateCheckpointFailureDiagnostic({ stage, code });
+  const transfer = code === 'TRANSFER_UNCERTAIN' ? checkpointTransferDiagnostic(error) : undefined;
+  return validateCheckpointFailureDiagnostic({ stage, code, ...(transfer === undefined ? {} : { transfer }) });
 }
 
 /** Wire/store boundary rejects undeclared fields and unsanitized remote diagnostics. */
 export function validateCheckpointFailureDiagnostic(value: unknown): CheckpointFailureDiagnostic {
-  invariant(value !== null && typeof value === 'object' && !Array.isArray(value), 'CHECKPOINT_DIAGNOSTIC', 'Invalid checkpoint diagnostic.', 400);
-  const record = value as Record<string, unknown>;
-  invariant(Object.keys(record).length === 2 && Object.keys(record).every(key => key === 'stage' || key === 'code')
-    && checkpointFailureStages.includes(record.stage as CheckpointFailureStage) && typeof record.code === 'string' && codes.has(record.code),
+  let stage: unknown, code: unknown, transfer: unknown, hasTransfer = false, valid = false;
+  try {
+    if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+      const keys = Reflect.ownKeys(value), descriptors = Object.getOwnPropertyDescriptors(value);
+      hasTransfer = keys.includes('transfer');
+      valid = keys.length === (hasTransfer ? 3 : 2) && keys.every(key => key === 'stage' || key === 'code' || key === 'transfer')
+        && Boolean(descriptors.stage && 'value' in descriptors.stage && descriptors.code && 'value' in descriptors.code)
+        && (!hasTransfer || Boolean(descriptors.transfer && 'value' in descriptors.transfer));
+      stage = descriptors.stage?.value; code = descriptors.code?.value; transfer = descriptors.transfer?.value;
+    }
+  } catch { /* Reject hostile descriptors without evaluating accessors. */ }
+  invariant(valid && checkpointFailureStages.includes(stage as CheckpointFailureStage) && typeof code === 'string' && codes.has(code)
+    && (!hasTransfer || code === 'TRANSFER_UNCERTAIN'),
   'CHECKPOINT_DIAGNOSTIC', 'Invalid checkpoint diagnostic.', 400);
-  return { stage: record.stage as CheckpointFailureStage, code: record.code };
+  return { stage: stage as CheckpointFailureStage, code, ...(hasTransfer ? { transfer: validateCheckpointTransferDiagnostic(transfer) } : {}) };
 }

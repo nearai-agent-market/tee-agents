@@ -5,6 +5,27 @@ import { checkServerIdentity, createSecureContext, type ConnectionOptions, type 
 import { PlatformError, invariant } from '../core/errors.ts';
 import { appraiseEvidence, channelReportData, DstackVerifier, object, validatePolicy, type AttestationPolicy, type AttestedIdentity } from './attestation.ts';
 
+export const verifiedRequestFailureCauses = [
+  'unknown', 'timeout', 'cancelled', 'ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN',
+  'TLS_REJECTED', 'TLS_PIN_MISMATCH', 'TLS_PEER_MISSING', 'IDENTITY_EXPIRED', 'RESPONSE_TOO_LARGE', 'REDIRECT_REJECTED',
+  'CERT_HAS_EXPIRED', 'CERT_NOT_YET_VALID', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY', 'ERR_TLS_CERT_ALTNAME_INVALID',
+] as const;
+export type VerifiedRequestFailureCause = typeof verifiedRequestFailureCauses[number];
+const requestAbortCauses = new WeakMap<object, 'timeout' | 'cancelled'>();
+function ownCode(error: unknown): unknown {
+  try { return error !== null && typeof error === 'object' ? Object.getOwnPropertyDescriptor(error, 'code')?.value : undefined; }
+  catch { return undefined; }
+}
+/** Private observations only: never replace an error or inspect its message/cause. */
+export function verifiedRequestFailureCause(error: unknown): VerifiedRequestFailureCause {
+  const abort = error !== null && typeof error === 'object' ? requestAbortCauses.get(error) : undefined;
+  if (abort) return abort;
+  const code = ownCode(error);
+  return typeof code === 'string' && verifiedRequestFailureCauses.includes(code as VerifiedRequestFailureCause)
+    && code !== 'timeout' && code !== 'cancelled' ? code as VerifiedRequestFailureCause : 'unknown';
+}
+
 export interface VerifiedRequest {
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD';
   headers?: Record<string, string>;
@@ -56,6 +77,9 @@ async function exchange(url: URL, init: VerifiedRequest, config: {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), config.timeoutMs);
   const signal = init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
+  let abortedBy: 'timeout' | 'cancelled' | undefined;
+  const observeAbort = () => { abortedBy = controller.signal.aborted && signal.reason === controller.signal.reason ? 'timeout' : 'cancelled'; };
+  if (signal.aborted) observeAbort(); else signal.addEventListener('abort', observeAbort, { once: true });
   // Disable TLS session resumption: checkServerIdentity must execute on every handshake.
   const agent = new https.Agent({ keepAlive: false, maxCachedSessions: 0, ...(config.ca === undefined ? {} : { ca: config.ca }), ...(config.clientIdentity ?? {}), checkServerIdentity(host, cert) {
     const invalid = checkServerIdentity(host, cert);
@@ -102,7 +126,12 @@ async function exchange(url: URL, init: VerifiedRequest, config: {
       req.on('error', reject);
       req.end(body);
     });
-  } finally { clearTimeout(timer); agent.destroy(); }
+  } catch (error) {
+    // Both paths produce native ABORT_ERR. Only the signal owned here can tell
+    // them apart; arbitrary AbortErrors remain unknown. Preserve the same error.
+    if (abortedBy && ownCode(error) === 'ABORT_ERR' && error !== null && typeof error === 'object') requestAbortCauses.set(error, abortedBy);
+    throw error;
+  } finally { clearTimeout(timer); signal.removeEventListener('abort', observeAbort); agent.destroy(); }
 }
 
 /** Only this module can construct a destination; it owns the pinned request path. */

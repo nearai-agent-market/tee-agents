@@ -165,6 +165,14 @@ or agent turn was retried. At 03:05 UTC all four dependencies were independently
 confirmed stopped with their disks retained; the exact paired cleanup timers
 were suspended under the preservation record.
 
+New local diagnostics retain the exact transfer action and a finite native
+failure cause without changing the public `TRANSFER_UNCERTAIN` error or retrying
+the request. An actual TLS regression records `commit/timeout`, preserves the
+dirty worker and local snapshot, and keeps the outcome uncertain even if the
+server later completes its backup. Legacy records receive no inferred cause.
+All 933 local tests pass with zero skips, together with type checking and build;
+this does not retrospectively identify the failed cloud requests.
+
 The separate operator inventory-refresh and shutdown-ownership changes pass
 924 local tests with zero skips, type checking and build, including independent
 review of actual HTTPS shutdown and delayed SQLite writes. Inventory refresh

@@ -158,12 +158,13 @@ test('assigned worker and failed checkpoint survive drain with sanitized checkpo
   const message = f.store.acceptMessage(lease, 'failure', version.packageDigest, 'input'); f.store.nextMessage(lease);
   f.store.recordGatewayFailure(lease, message.id, { stage: 'upstream', code: 'INFERENCE_RESPONSE', status: 502 });
   f.store.finishTurn(lease, message.id, 'interrupted', { stage: 'wait', code: 'OPERATION_TIMEOUT' });
-  f.store.beginCheckpoint(lease); f.store.checkpointFailed(lease, { stage: 'quiesce', code: 'RUNTIME_STOP_FORCED' });
+  f.store.beginCheckpoint(lease); f.store.checkpointFailed(lease, { stage: 'capture', code: 'TRANSFER_UNCERTAIN', transfer: { action: 'commit', cause: 'timeout' } });
   await f.operator.drain(); const snapshot = await f.operator.snapshot(), row = snapshot.entries[0]!;
   assert.equal(row.state, 'quarantined'); assert.equal(row.everAssigned, true); assert.equal(row.assignment?.threadStatus, 'checkpointing');
   assert.equal(row.assignment?.latestThreadCheckpoint?.id, checkpoint.id); assert.equal(row.assignment?.latestThreadCheckpoint?.backupReceiptPresent, true);
   assert.deepEqual(row.assignment?.checkpointFailure, f.store.checkpointFailure(lease));
-  assert.equal(row.assignment?.checkpointFailure?.stage, 'quiesce'); assert.equal(row.assignment?.checkpointFailure?.code, 'RUNTIME_STOP_FORCED');
+  assert.equal(row.assignment?.checkpointFailure?.stage, 'capture'); assert.equal(row.assignment?.checkpointFailure?.code, 'TRANSFER_UNCERTAIN');
+  assert.deepEqual(row.assignment?.checkpointFailure?.transfer, { action: 'commit', cause: 'timeout' });
   assert.deepEqual(row.assignment?.latestTurnFailure, f.store.latestTurnFailure(lease));
   assert.equal(row.assignment?.latestTurnFailure?.messageId, message.id); assert.equal(row.assignment?.latestTurnFailure?.stage, 'wait');
   assert.deepEqual(row.assignment?.latestGatewayFailure, f.store.latestGatewayFailure(lease));

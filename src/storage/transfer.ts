@@ -11,6 +11,7 @@ import { validateAuthorityCheckpoint } from '../control/worker-authority.ts';
 import { connectVerifiedDestination, type ConnectionOptionsVerified, type VerifiedDestination } from '../providers/channel.ts';
 import { sameRpcLease, validateRpcLease } from '../worker/rpc.ts';
 import { FileCheckpointStore, type CaptureRequest, type CheckpointManifest, type CheckpointStore, type RestoreRequest } from './checkpoints.ts';
+import { CheckpointTransferUncertain } from './transfer-diagnostics.ts';
 
 const CHUNK_BYTES = 1024 * 1024;
 type TransferAction = 'begin' | 'chunk' | 'commit' | 'manifest' | 'read';
@@ -256,7 +257,7 @@ export class RemoteCheckpointStore implements CheckpointStore {
     await active(guard);
     let response: Response;
     try { response = await this.destination.request(`/v1/checkpoints/${action}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ lease: this.options.lease, checkpoint, ...fields }), signal: guard.signal }); }
-    catch { throw new PlatformError('TRANSFER_UNCERTAIN', 'Checkpoint acknowledgement is unavailable; preserve worker state.', 503); }
+    catch (error) { throw new CheckpointTransferUncertain(action, error); }
     const result = object(await response.json());
     if (!response.ok) {
       const error = result.error && typeof result.error === 'object' ? result.error as Record<string, unknown> : {};

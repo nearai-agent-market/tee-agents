@@ -244,6 +244,51 @@ test('invalid, expired and deleted checkpoint diagnostics cannot alter durable s
   assert.equal(f.store.checkpointFailure(lease), undefined);
 });
 
+test('first checkpoint transfer detail is atomic, immutable and survives durable reopen', t => {
+  const f = fixture(t); f.worker('diagnostic-worker'); const lease = f.store.allocate(f.scope);
+  const diagnostic = { stage: 'capture', code: 'TRANSFER_UNCERTAIN', transfer: { action: 'commit', cause: 'timeout' } };
+  assert.throws(() => f.store.checkpointFailed(lease, { ...diagnostic, transfer: { ...diagnostic.transfer, raw: 'private' } }), { code: 'CHECKPOINT_DIAGNOSTIC' });
+  assert.equal(f.store.checkpointFailure(lease), undefined); assert.equal(f.store.workerStatus(lease.workerId), 'leased');
+  f.store.beginCheckpoint(lease); f.store.checkpointFailed(lease, diagnostic);
+  f.store.checkpointFailed(lease, { ...diagnostic, transfer: { action: 'begin', cause: 'cancelled' } });
+  f.store.checkpointFailed(lease); f.reopen();
+  assert.deepEqual(f.store.checkpointFailure(lease), { ...diagnostic, recordedAt: 1000 });
+  assert.equal(f.store.workerStatus(lease.workerId), 'quarantined');
+  assert.throws(() => f.store.checkpointFailure({ ...lease, epoch: 'other' }), { code: 'WORKER_ENROLLMENT_MISMATCH' });
+});
+
+test('legacy checkpoint failures remain exact and cannot acquire details from a later failure', t => {
+  const f = fixture(t); f.worker('legacy-worker'); const lease = f.store.allocate(f.scope);
+  const legacy = { stage: 'capture', code: 'TRANSFER_UNCERTAIN' };
+  f.store.beginCheckpoint(lease); f.store.checkpointFailed(lease, legacy);
+  const db = new DatabaseSync(join(f.directory, 'control.db')); db.exec('DROP TABLE worker_checkpoint_transfer_failures'); db.close(); f.reopen();
+  f.store.checkpointFailed(lease, { ...legacy, transfer: { action: 'commit', cause: 'timeout' } }); f.reopen();
+  assert.deepEqual(f.store.checkpointFailure(lease), { ...legacy, recordedAt: 1000 });
+});
+
+test('a failed companion write rolls back the first diagnostic and quarantine together', t => {
+  const f = fixture(t); f.worker('diagnostic-worker'); const lease = f.store.allocate(f.scope);
+  const diagnostic = { stage: 'capture', code: 'TRANSFER_UNCERTAIN', transfer: { action: 'commit', cause: 'timeout' } };
+  const db = new DatabaseSync(join(f.directory, 'control.db'));
+  try {
+    db.exec("CREATE TRIGGER reject_transfer_diagnostic BEFORE INSERT ON worker_checkpoint_transfer_failures BEGIN SELECT RAISE(FAIL, 'synthetic write failure'); END");
+    assert.throws(() => f.store.checkpointFailed(lease, diagnostic));
+    assert.equal(f.store.checkpointFailure(lease), undefined); assert.equal(f.store.workerStatus(lease.workerId), 'leased');
+    db.exec('DROP TRIGGER reject_transfer_diagnostic');
+    f.store.checkpointFailed(lease, diagnostic);
+    assert.deepEqual(f.store.checkpointFailure(lease), { ...diagnostic, recordedAt: 1000 });
+  } finally { db.close(); }
+});
+
+test('corrupted stored transfer detail is rejected before operator projection', t => {
+  const f = fixture(t); f.worker('diagnostic-worker'); const lease = f.store.allocate(f.scope);
+  f.store.checkpointFailed(lease, { stage: 'capture', code: 'TRANSFER_UNCERTAIN', transfer: { action: 'commit', cause: 'timeout' } });
+  const db = new DatabaseSync(join(f.directory, 'control.db'));
+  try { db.prepare('UPDATE worker_checkpoint_transfer_failures SET cause=? WHERE worker=?').run('secret'.repeat(100_000), lease.workerId); }
+  finally { db.close(); }
+  assert.throws(() => f.store.checkpointFailure(lease), { code: 'CHECKPOINT_DIAGNOSTIC' });
+});
+
 test('expired generations and capabilities fail after a new allocation', t => {
   const f = fixture(t); f.worker(); f.worker(); const lease = f.store.allocate(f.scope, 1000);
   f.store.bindAssignment(lease, 'assignment-a');
