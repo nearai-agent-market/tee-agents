@@ -30,10 +30,12 @@ was accepted after fresh ownership, idle-state and zero-active-work checks.
 Neither request permits restarting or deleting the retained resources.
 
 The latest local cross-service integration passed two parallel OpenCode sessions,
-fresh-worker continuation and real restic backup/restore. Its cloud provider,
-attestation and inference remain synthetic. Commit `9c6a4bd` passed 768 tests
-with zero skips, type checking, build and the publication scan. Its new Market
-deletion guards and operator effects observer have not been deployed.
+fresh-worker continuation and real restic backup/restore with a single backup
+slot. Its cloud provider, attestation and inference remain synthetic. Commit
+`2e5f817` passed 840 tests with zero skips, type checking, build and the publication
+scan. The checkpoint queue and scoped gateway/turn diagnostics have not yet
+been deployed. A failure during checkpointing cannot overwrite the separately
+recorded original turn failure; all diagnostic fields exclude raw content.
 
 A fresh cloud test using the earlier `f96bbd6` images failed at its 17-minute
 startup cutoff. Phala reported a booted CVM, but exact-image container metadata

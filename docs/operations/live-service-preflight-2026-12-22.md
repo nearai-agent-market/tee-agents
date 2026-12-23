@@ -5,6 +5,15 @@ end-to-end agent session, session recovery or 50-session readiness.
 
 ## Latest follow-up: 2026-12-23
 
+After the failed cloud test below, commits `cc7f3df` and `2e5f817` added a bounded
+checkpoint queue and separate finite gateway/turn failure records. All 840 tests
+passed with zero skips, along with type checking, build and publication scanning.
+The assembled local TLS/OpenCode/restic test also passed two parallel threads
+and fresh-worker continuation with one backup slot. Cloud provisioning,
+attestation and inference in that integration remain synthetic. These changes
+are not yet in the cloud images and cannot explain the earlier failures
+retrospectively.
+
 Fresh control and worker images built from `7866f54` passed verified controller
 startup at 00:30 UTC. Two workers subsequently passed attestation, exact sealed
 configuration and runtime readiness. At 00:38 UTC the driver admitted two turns
