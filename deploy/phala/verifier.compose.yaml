@@ -1,0 +1,17 @@
+# Merge into the trusted control/build service Compose. Do not publish this port.
+services:
+  verifier:
+    image: ghcr.io/dstack-tee/dstack-verifier:0.6.7@sha256:958fcc04e96d6f0325b53a03a3e7177df5d38c6cf13882b2c7ee60ac64d4d78e
+    command: ["--config", "/etc/dstack/dstack-verifier.toml"]
+    expose: ["8080"]
+    restart: unless-stopped
+    volumes:
+      - verified-os-cache:/tmp/dstack-verifier/cache
+    networks: [verification]
+    logging:
+      driver: none
+networks:
+  # Outbound collateral/OS downloads are required. No tenant containers join this network.
+  verification: {}
+volumes:
+  verified-os-cache: {}

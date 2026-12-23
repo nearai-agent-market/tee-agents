@@ -1,0 +1,21 @@
+node_modules/
+dist/
+.tools/
+.research/
+.gstack/
+.state/
+.env
+.env.*
+!.env.example
+*.log
+coverage/
+*.tsbuildinfo
+# Private discovery notes and reproducibility captures stay on this workstation.
+WORK-STATE.md
+*-RESEARCH.md
+RED-TIMMY-MIGRATION.md
+VERCEL-REFERENCE.md
+docs/designs/confidential-agent-platform.md
+docs/engineering/runtime-probe.md
+docs/engineering/inference-contract.md
+docs/engineering/phala-attestation-contract.md

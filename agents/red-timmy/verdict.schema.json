@@ -1,0 +1,51 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "red-review/verdict@1",
+  "type": "object",
+  "required": ["schema", "target", "summary", "findings", "counts", "verified_safe", "not_covered"],
+  "properties": {
+    "schema": { "const": "red-review/verdict@1" },
+    "target": { "type": "string" },
+    "summary": { "type": "string" },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "title", "severity", "confidence", "verified", "file", "impact", "fix"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^F-[0-9]+$" },
+          "title": { "type": "string" },
+          "severity": { "enum": ["critical", "high", "medium", "low", "info"] },
+          "confidence": { "enum": ["confirmed", "firm", "tentative"] },
+          "verified": { "type": "boolean" },
+          "file": { "type": "string" },
+          "line": { "type": ["integer", "null"] },
+          "category": { "enum": ["authz", "injection", "ssrf", "secret-leak", "deserialization", "insecure-default", "race", "denial-of-wallet", "prompt-injection", "logic", "other"] },
+          "cwe": { "type": ["string", "null"] },
+          "impact": { "type": "string" },
+          "fix": { "type": "string" },
+          "poc": { "type": ["string", "null"] },
+          "candidates": { "type": "array", "items": { "type": "string", "pattern": "^C-[0-9]+$" } }
+        }
+      }
+    },
+    "counts": {
+      "type": "object",
+      "required": ["critical", "high", "medium", "low", "info"],
+      "properties": {
+        "critical": { "type": "integer" }, "high": { "type": "integer" },
+        "medium": { "type": "integer" }, "low": { "type": "integer" }, "info": { "type": "integer" }
+      }
+    },
+    "dismissed": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["candidate", "reason"],
+        "properties": { "candidate": { "type": "string", "pattern": "^C-[0-9]+$" }, "reason": { "type": "string" } }
+      }
+    },
+    "verified_safe": { "type": "array", "items": { "type": "string" } },
+    "not_covered": { "type": "array", "items": { "type": "string" } }
+  }
+}

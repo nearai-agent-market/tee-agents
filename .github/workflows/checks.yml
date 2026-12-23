@@ -1,0 +1,86 @@
+name: checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .node-version
+      # UID1000 is part of the worker contract. Keep the runner's checkout and
+      # .git ownership intact; its ancestors need not be accessible to UID1000.
+      - name: Prepare disposable UID1000 checkout
+        run: |
+          ci_root="$(mktemp -d /tmp/tee-agents-verify.XXXXXX)"
+          git clone --mirror --no-hardlinks "$GITHUB_WORKSPACE" "$ci_root/worktree/.git"
+          git -C "$ci_root/worktree" config core.bare false
+          git -C "$ci_root/worktree" checkout --detach "$(git rev-parse HEAD)"
+          test "$(git -C "$ci_root/worktree" rev-parse HEAD)" = "$(git rev-parse HEAD)"
+          mkdir -m 0700 "$ci_root/home"
+          chmod 0711 "$ci_root" "$ci_root/worktree"
+          sudo chown -R 1000:1000 "$ci_root"
+          echo "CI_WORKSPACE=$ci_root/worktree" >> "$GITHUB_ENV"
+          echo "CI_HOME=$ci_root/home" >> "$GITHUB_ENV"
+      - name: Verify as the runtime UID
+        run: |
+          cd "$CI_WORKSPACE"
+          sudo env -i HOME="$CI_HOME" PATH="$PATH" CI=true PLAYWRIGHT_BROWSERS_PATH="$CI_WORKSPACE/.tools/browsers" \
+            setpriv --reuid=1000 --regid=1000 --clear-groups /bin/bash -euo pipefail <<'CHECKS'
+          test "$(id -u)" = 1000
+          npm ci --ignore-scripts
+          bash scripts/install-check-tools.sh
+          npm run typecheck
+          npm test
+          npm run build
+          python3 scripts/scan-publication.py
+          node node_modules/playwright-core/cli.js install chromium
+          CHECKS
+      - name: Install Chromium system dependencies
+        run: sudo "$(command -v node)" "$CI_WORKSPACE/node_modules/playwright-core/cli.js" install-deps chromium
+      - name: Check the real browser as the runtime UID
+        run: |
+          cd "$CI_WORKSPACE"
+          sudo env -i HOME="$CI_HOME" PATH="$PATH" CI=true PLAYWRIGHT_BROWSERS_PATH="$CI_WORKSPACE/.tools/browsers" \
+            setpriv --reuid=1000 --regid=1000 --clear-groups "$(command -v node)" tests/browser/browser.integration.ts
+  runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .node-version
+      - name: Prepare disposable UID1000 checkout
+        run: |
+          ci_root="$(mktemp -d /tmp/tee-agents-runtime.XXXXXX)"
+          git clone --mirror --no-hardlinks "$GITHUB_WORKSPACE" "$ci_root/worktree/.git"
+          git -C "$ci_root/worktree" config core.bare false
+          git -C "$ci_root/worktree" checkout --detach "$(git rev-parse HEAD)"
+          test "$(git -C "$ci_root/worktree" rev-parse HEAD)" = "$(git rev-parse HEAD)"
+          mkdir -m 0700 "$ci_root/home"
+          chmod 0711 "$ci_root" "$ci_root/worktree"
+          sudo chown -R 1000:1000 "$ci_root"
+          echo "CI_WORKSPACE=$ci_root/worktree" >> "$GITHUB_ENV"
+          echo "CI_HOME=$ci_root/home" >> "$GITHUB_ENV"
+      - name: Build and check the isolated runtime as UID1000
+        run: |
+          cd "$CI_WORKSPACE"
+          sudo env -i HOME="$CI_HOME" PATH="$PATH" CI=true \
+            setpriv --reuid=1000 --regid=1000 --groups="$(stat -c %g /var/run/docker.sock)" /bin/bash -euo pipefail <<'CHECKS'
+          test "$(id -u)" = 1000
+          npm ci --ignore-scripts
+          bash scripts/prepare-runtime.sh
+          docker --host=unix:///var/run/docker.sock build --file deploy/runtime/Dockerfile --tag tee-agents-runtime:ci .
+          image_id="$(docker --host=unix:///var/run/docker.sock image inspect --format '{{.Id}}' tee-agents-runtime:ci)"
+          node tests/worker/coordinator.integration.ts "$image_id"
+          node tests/browser/browser.integration.ts "$image_id"
+          CHECKS
