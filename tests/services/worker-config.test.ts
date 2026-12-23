@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createHash } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { validateWorkerBootstrapConfiguration, validateWorkerTemplate, workerEnvironmentDigest } from '../../src/services/worker-config.ts';
 
 function template() {
@@ -95,9 +95,11 @@ for (const [name, change] of [
 });
 
 test('rejects unknown keys, supplied supervisor identity, missing scopes and unbounded transport data', () => {
+  // Generate an ephemeral in-memory key so rejection coverage needs no committed private-key fixture.
+  const privateKey = generateKeyPairSync('ed25519').privateKey.export({ format: 'pem', type: 'pkcs8' });
   const raw = template();
   const altered = (value: object) => ({ ...raw, connections: { ...raw.connections, authority: { ...raw.connections.authority, ...value } } });
-  for (const value of [{ clientIdentity: { cert: 'supplied', key: 'secret' } }, { signal: {} }, { requestTimeoutMs: 0 }, { identityLifetimeMs: 300001 }, { evidenceTimeoutMs: 120001 }, { maxResponseBytes: 2 ** 30 }, { ca: '-----BEGIN PRIVATE KEY-----\nprivate\n-----END PRIVATE KEY-----' }, { ca: '-----BEGIN CERTIFICATE-----\nbad\n-----END CERTIFICATE-----' }, { policy: { ...raw.connections.authority.policy, expectedInstanceId: undefined } }]) assert.throws(() => validateWorkerTemplate(altered(value)));
+  for (const value of [{ clientIdentity: { cert: 'supplied', key: 'secret' } }, { signal: {} }, { requestTimeoutMs: 0 }, { identityLifetimeMs: 300001 }, { evidenceTimeoutMs: 120001 }, { maxResponseBytes: 2 ** 30 }, { ca: privateKey }, { ca: '-----BEGIN CERTIFICATE-----\nbad\n-----END CERTIFICATE-----' }, { policy: { ...raw.connections.authority.policy, expectedInstanceId: undefined } }]) assert.throws(() => validateWorkerTemplate(altered(value)));
   assert.throws(() => validateWorkerTemplate({ ...raw, providerKey: 'secret' }));
   assert.throws(() => validateWorkerTemplate({ ...raw, connections: { authority: raw.connections.authority } }));
   assert.throws(() => validateWorkerTemplate({ ...raw, modelProfiles: { confidential: { ...raw.modelProfiles.confidential, apiKey: 'secret' } } }));

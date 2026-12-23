@@ -1,0 +1,11 @@
+# Reviewed negative-test fixture spans only. Exact matching, not patterns.
+# The PEM opening marker is NOT allowlisted: it would hide real private keys.
+
+# tests/browser/policy.test.ts:11: Pure browser policy rejects a loopback URL containing dummy basic-auth userinfo.
+http://user:pass@127.0.0.1:3000',
+
+# tests/providers/discovery.test.ts:203: Fake provider discovery returns dummy userinfo; discovery rejects it before any connection.
+https://user:pass@${instanceId}-443.${gateway}`
+
+# tests/services/control-env-config.test.ts:166: Pure sealed-config validation rejects an example S3 endpoint with synthetic userinfo.
+https://user:password@s3.synthetic.example'
