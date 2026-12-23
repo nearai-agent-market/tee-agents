@@ -247,15 +247,29 @@ test('a refreshed commit with lost acknowledgement or cancellation is never sent
 
 test('lease revocation during refreshed attestation prevents the commit POST', async t => {
   const f = await fixture(t); delayBegin(t, f.service);
+  const capture = f.first.files.capture.bind(f.first.files);
+  t.mock.method(f.first.files, 'capture', async (...args: Parameters<typeof capture>) => {
+    const checkpoint = await capture(...args);
+    // Reproduce slow local capture: a legitimate refresh may precede BEGIN too.
+    await new Promise(resolve => setTimeout(resolve, 1800));
+    return checkpoint;
+  });
   const client = await f.client(f.first.files, { identityLifetimeMs: 4000, requestTimeoutMs: 3500 });
   const guard = f.guard(), assertActive = guard.assertActive;
   guard.assertActive = async () => {
+    const begin = f.requests.findIndex(request => request.path.endsWith('/begin'));
+    // Empty roots need no chunks: the first attestation after BEGIN is for COMMIT.
+    if (begin >= 0 && f.requests.slice(begin + 1).some(request => request.path.startsWith('/v1/attestation'))) f.revoke();
     await assertActive();
-    invariant(f.requests.filter(request => request.path.startsWith('/v1/attestation')).length < 2, 'STALE_LEASE', 'Synthetic lease revoked during refresh.');
   };
   await assert.rejects(client.capture({ lease: f.lease, version, roots: f.first.roots, interrupted: false, guard }), { code: 'STALE_LEASE' });
+  const begin = f.requests.findIndex(request => request.path.endsWith('/begin'));
+  assert(begin >= 0);
   assert.equal(f.requests.filter(request => request.path.endsWith('/begin')).length, 1);
-  assert.equal(f.requests.filter(request => request.path.startsWith('/v1/attestation')).length, 2);
+  assert.equal(f.requests.slice(0, begin).filter(request => request.path.startsWith('/v1/attestation')).length, 2);
+  const refreshed = f.requests.slice(begin + 1).filter(request => request.path.startsWith('/v1/attestation'));
+  assert.equal(refreshed.length, 1); assert.equal(refreshed[0]!.peer, false); assert.equal(refreshed[0]!.bytes, 0);
+  assert.equal(f.requests.filter(request => request.path.endsWith('/chunk')).length, 0);
   assert.equal(f.requests.filter(request => request.path.endsWith('/commit')).length, 0);
   assert.equal(f.backups.length, 0);
 });
