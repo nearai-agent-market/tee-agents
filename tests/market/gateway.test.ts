@@ -1,5 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { ControlStore } from '../../src/control/store.ts';
+import { GatewayRecords } from '../../src/services/gateway-records.ts';
+import { createControlMarketJournal } from '../../src/market/adapters.ts';
 import { MarketGateway } from '../../src/market/gateway.ts';
 import { fixture, limits, assignmentItem, messageItem } from './fixtures.ts';
 
@@ -50,6 +56,8 @@ test('durable intent precedes each mutation, completed response is replayed with
   const f = fixture(); await f.initialize();
   const args = { request_key: 'send-one', body: 'Approved result' };
   const first = await f.gateway.call(f.context, 'market_send_message', args);
+  assert.deepEqual(first, { recorded: true, messageId: '00000000-0000-4000-8000-000000000001', assignmentId: 'assignment-a', createdAt: '2026-12-22T00:00:00Z' });
+  assert.deepEqual([...f.results.values()], [first]);
   assert.deepEqual(await f.gateway.call(f.context, 'market_send_message', args), first);
   assert.equal(f.calls.length, 1);
   assert.ok(f.events.indexOf('prepare') < f.events.indexOf('sending'));
@@ -57,6 +65,107 @@ test('durable intent precedes each mutation, completed response is replayed with
   assert.deepEqual(f.calls[0]!.args, { assignment_id: 'assignment-a', body: 'Approved result', client_request_id: 'send-one', attachment_ids: [] });
   await assert.rejects(f.gateway.call(f.context, 'market_send_message', { ...args, body: 'Changed content' }));
   assert.equal(f.calls.length, 1);
+});
+
+test('message receipt survives actual SQLite reopen without resending or exposing upstream metadata', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'market-message-receipt-'));
+  let now = 1000;
+  const options = { path: join(directory, 'control.db'), authorityDirectory: join(directory, 'authority'), mode: 'local' as const, clock: { now: () => now } };
+  let store = new ControlStore(options);
+  const version = { packageDigest: `sha256:${'a'.repeat(64)}`, imageDigest: `sha256:${'b'.repeat(64)}`, runtimeVersion: '2.6.7', stateFormat: 1 as const };
+  const deployment = store.createDeployment('tenant-a', version, 'manifest-a');
+  const scope = store.createThread('tenant-a', deployment);
+  store.bindApprovedAssignment(scope, deployment, { ...version, tenantId: 'tenant-a', assignmentId: 'assignment-a', approvalId: 'approval-a', approvalDigest: `sha256:${'c'.repeat(64)}`, expiresAt: 100_000 });
+  store.registerReadyWorker({ workerId: 'worker-a', endpoint: 'http://127.0.0.1:1234', evidenceRef: 'synthetic', validUntil: 100_000, mode: 'local' });
+  const lease = store.allocate(scope);
+  const makeRecords = () => new GatewayRecords({ path: join(directory, 'gateway.db'), maxRecordBytes: 16_384, maxThreadBytes: 65_536,
+    assertScope(value) { assert.equal(value.tenantId, scope.tenantId); assert.equal(value.threadId, scope.threadId); assert.equal(value.assignmentId, store.assignmentFor(scope)); store.getThread(scope); },
+    assertDeleted() { throw new Error('Deletion is outside this test.'); },
+  });
+  let records = makeRecords();
+  t.after(() => { records.close(); store.close(); rmSync(directory, { recursive: true, force: true }); });
+  const f = fixture({ journal: createControlMarketJournal(store, records) }); await f.initialize();
+  const context = { ...f.context, ...scope, lease, guard: { signal: f.abort.signal, async assertActive() { store.assertLease(lease); } } };
+  const args = { request_key: 'persisted-message', body: '  Approved message\n' };
+  const upstream = messageItem({ messageId: '00000000-0000-4000-8000-000000000002', body: 'Approved message', createdAt: '2026-12-22T00:00:00.123456Z', privateMetadata: 'never persist this upstream metadata' });
+  f.state.respond = async () => upstream;
+  const expected = { recorded: true, messageId: upstream.messageId, assignmentId: 'assignment-a', createdAt: upstream.createdAt };
+  assert.deepEqual(await f.gateway.call(context, 'market_send_message', args), expected);
+  const intent = await f.dependencies.journal.prepare(context, 'market_send_message', args.request_key, args);
+  assert.equal(intent.status, 'completed'); assert.deepEqual(await records.getResult(context, intent.id), expected);
+  records.close(); store.close(); store = new ControlStore(options); records = makeRecords();
+  const next = new MarketGateway({ ...f.dependencies, journal: createControlMarketJournal(store, records) }, limits);
+  await next.initialize(f.abort.signal);
+  assert.deepEqual(await next.call(context, 'market_send_message', args), expected);
+  assert.equal(f.calls.length, 1); assert.deepEqual(await records.getResult(context, intent.id), expected);
+  // The actual outbox also fences its unknown transition after expiry. Its
+  // retained sending intent becomes unknown on recovery, never completed.
+  f.state.respond = async () => { now = lease.expiresAt + 1; return { ...upstream, messageId: '00000000-0000-4000-8000-000000000005' }; };
+  await assert.rejects(next.call(context, 'market_send_message', { ...args, request_key: 'expired-message' }), { code: 'MARKET_SCOPE' });
+  const ambiguous = store.observeEffects(scope, 'assignment-a', lease.generation).effects.find(effect => effect.id !== intent.id)!;
+  assert.equal(ambiguous.status, 'sending'); assert.equal(f.calls.length, 2);
+  await assert.rejects(records.getResult(context, ambiguous.id), { code: 'GATEWAY_RECORD_MISSING' });
+  records.close(); store.close(); store = new ControlStore(options); records = makeRecords();
+  assert.equal(store.outboxStatus(scope, ambiguous.id), 'unknown');
+  await assert.rejects(records.getResult(context, ambiguous.id), { code: 'GATEWAY_RECORD_MISSING' });
+});
+
+test('message receipt body comparison matches backend Unicode whitespace semantics', async () => {
+  for (const [body, accepted] of [['\u0085Approved message\u0085', 'Approved message'], ['\uFEFFApproved message\uFEFF', '\uFEFFApproved message\uFEFF']]) {
+    const f = fixture(); await f.initialize();
+    f.state.respond = async () => messageItem({ messageId: '00000000-0000-4000-8000-000000000006', body: accepted });
+    const receipt = await f.gateway.call(f.context, 'market_send_message', { request_key: 'unicode-message', body });
+    assert.deepEqual(receipt, { recorded: true, messageId: '00000000-0000-4000-8000-000000000006', assignmentId: 'assignment-a', createdAt: '2026-12-22T00:00:00Z' });
+    assert.equal(f.calls.length, 1); assert.equal([...f.intents.values()][0]!.status, 'completed');
+  }
+});
+
+test('legacy completed message results replay as stored without inventing identities', async () => {
+  const f = fixture(); await f.initialize(); const args = { request_key: 'legacy-message', body: 'Older result' };
+  const intent = await f.dependencies.journal.prepare(f.context, 'market_send_message', args.request_key, args);
+  await f.dependencies.journal.transition(f.context, intent.id, 'sending');
+  await f.dependencies.journal.saveResult(f.context, intent.id, { recorded: true });
+  await f.dependencies.journal.transition(f.context, intent.id, 'completed');
+  assert.deepEqual(await f.gateway.call(f.context, 'market_send_message', args), { recorded: true });
+  assert.equal(f.calls.length, 0);
+});
+
+test('malformed or foreign message acknowledgments stay unknown across replacement and never resend', async () => {
+  const valid = messageItem({ messageId: '00000000-0000-4000-8000-000000000003', body: 'Approved message' });
+  for (const [response, code] of [
+    [{ accepted: true }, 'MARKET_SCOPE'],
+    [{ ...valid, assignmentId: 'assignment-b' }, 'MARKET_SCOPE'],
+    [{ ...valid, messageId: 'aat_' + '1'.repeat(32) }, 'MARKET_COMPATIBILITY'],
+    [{ ...valid, id: valid.messageId }, 'MARKET_COMPATIBILITY'],
+    [{ ...valid, body: 'Different message' }, 'MARKET_COMPATIBILITY'],
+    [{ ...valid, senderAgentId: null }, 'MARKET_COMPATIBILITY'],
+    [{ ...valid, origin: 'axi' }, 'MARKET_COMPATIBILITY'],
+    [{ ...valid, createdAt: '2026-02-30T00:00:00Z' }, 'MARKET_COMPATIBILITY'],
+    [{ ...valid, createdAt: 'private-metadata' }, 'MARKET_COMPATIBILITY'],
+  ] as const) {
+    const f = fixture(); await f.initialize(); f.state.respond = async () => response;
+    const args = { request_key: 'ambiguous-message', body: 'Approved message' };
+    await assert.rejects(f.gateway.call(f.context, 'market_send_message', args), { code });
+    assert.equal([...f.intents.values()][0]!.status, 'unknown'); assert.equal(f.results.size, 0);
+    const next = new MarketGateway(f.dependencies, limits); await next.initialize(f.abort.signal);
+    await assert.rejects(next.call(f.context, 'market_send_message', args), { code: 'MARKET_UNKNOWN' });
+    await assert.rejects(next.call(f.context, 'market_send_message', { ...args, request_key: 'renamed-message' }), { code: 'MARKET_UNKNOWN' });
+    assert.equal(f.calls.length, 1);
+  }
+});
+
+test('scope loss immediately after a valid send response persists no receipt and releases no success', async () => {
+  for (const cancelled of [false, true]) {
+    const f = fixture(); await f.initialize();
+    f.state.respond = async () => {
+      if (cancelled) f.abort.abort(); else f.fence();
+      return messageItem({ messageId: '00000000-0000-4000-8000-000000000004', body: 'Approved message' });
+    };
+    await assert.rejects(f.gateway.call(f.context, 'market_send_message', { request_key: 'fenced-message', body: 'Approved message' }), { code: cancelled ? 'MARKET_CANCELLED' : 'MARKET_SCOPE' });
+    assert.equal(f.calls.length, 1); assert.equal(f.results.size, 0);
+    assert.equal([...f.intents.values()][0]!.status, 'unknown');
+    assert.equal(f.events.includes('completed'), false); assert.equal(f.events.includes('log-completed'), false);
+  }
 });
 
 test('ambiguous side effect survives gateway replacement and neither same nor fresh keys resend', async () => {

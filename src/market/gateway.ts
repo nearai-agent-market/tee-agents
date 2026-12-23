@@ -29,6 +29,24 @@ function publicArtifact(handle: string, a: ArtifactRecord) {
   return { handle, filename: a.filename, contentType: a.contentType, byteSize: a.byteSize, sha256: a.sha256 };
 }
 
+function messageReceipt(context: MarketContext, body: unknown, payload: unknown) {
+  marketRequire(record(payload), 'MARKET_COMPATIBILITY');
+  marketRequire(payload.assignmentId === context.assignmentId, 'MARKET_SCOPE');
+  // Rust str::trim() uses Unicode White_Space, which differs from JS trim()
+  // for NEL (U+0085) and BOM (U+FEFF).
+  const acceptedBody = typeof body === 'string' ? body.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '') : null;
+  // The worker MCP returns the created AssignmentMessage, with a UUID identity
+  // and a UTC timestamp. Validate the acknowledgment before making it durable;
+  // account/sender metadata and the accepted body never enter the receipt.
+  marketRequire(typeof payload.messageId === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(payload.messageId)
+    && payload.id === undefined && acceptedBody !== null && acceptedBody.length > 0 && payload.body === acceptedBody
+    && payload.origin === 'direct' && identifier(payload.senderAgentId)
+    && typeof payload.createdAt === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/.test(payload.createdAt)
+    && Number.isFinite(Date.parse(payload.createdAt)), 'MARKET_COMPATIBILITY');
+  marketRequire(new Date(payload.createdAt).toISOString().slice(0, 19) === payload.createdAt.slice(0, 19), 'MARKET_COMPATIBILITY');
+  return { recorded: true, messageId: payload.messageId, assignmentId: context.assignmentId, createdAt: payload.createdAt };
+}
+
 export class MarketGateway {
   private readonly dependencies: MarketDependencies;
   private readonly limits: MarketLimits;
@@ -328,7 +346,8 @@ export class MarketGateway {
         marketRequire(tool === 'market_cancel_assignment', 'MARKET_SCOPE');
         await this.output(context, 'cancel', args); upstream.reason = args.reason; name = 'marketplace__cancel_assignment';
       }
-      await this.invoke(context.guard, name, upstream);
+      const response = await this.invoke(context.guard, name, upstream);
+      if (tool === 'market_send_message') return messageReceipt(context, args.body, response);
       return { recorded: true };
     });
   }

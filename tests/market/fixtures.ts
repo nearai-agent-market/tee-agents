@@ -45,6 +45,7 @@ export function fixture(overrides: Partial<MarketDependencies> = {}, caps: Parti
     async respond(name: string, args: Record<string, unknown>): Promise<unknown> {
       if (name === 'marketplace__list_my_assignments') return { assignments: rows.filter(row => row.status === args.status).slice(Number(args.offset), Number(args.offset) + Number(args.limit)).map(assignmentItem) };
       if (name === 'marketplace__read_messages') return { messages: [], total: 0 };
+      if (name === 'marketplace__send_message') return messageItem({ messageId: '00000000-0000-4000-8000-000000000001', assignmentId: args.assignment_id, body: String(args.body).replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '') });
       if (name === 'marketplace__upload_file') return { uploadId: 'upload-a', uploadUrl: 'https://storage.example/upload?signature=synthetic', fileUrl: 'https://market.near.ai/files/synthetic/report.txt' };
       return { accepted: true };
     },
