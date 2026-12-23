@@ -272,3 +272,26 @@ all Git history for publication scanning, and supply the coordinator fixture's
 required thread-creation idempotency key. Production identity and API guards were
 unchanged. These hosted code and local runtime checks do not establish successful
 cloud bootstrap, live concurrency, checkpoint persistence or recovery.
+
+## Single-worker startup isolation
+
+The subsequent health-only run `689f98b4` used the same approved supervisor and
+runtime images, one CVM and a ten-minute total limit. Its driver passed 24 focused
+offline checks with zero skips before launch. Initial VM boot completed at
+10:51:02 UTC; Phala accepted the sealed environment at 10:51:06 UTC without an
+allowlist change. The worker TLS endpoint remained unavailable through the
+original nine-minute work cutoff at 10:58:11 UTC.
+
+Read-only container metadata showed both supervisor and verifier running. Later
+uptime observations indicate that the supervisor restarted while the verifier
+continued running. They do not identify the failing startup step. Container logs
+were disabled and were not enabled; no raw log content was collected. The pinned
+runtime manifest was available from the test host, which does not establish
+successful download inside the CVM.
+
+The run admitted no job and made no inference or Market call. The unused worker
+was independently confirmed absent and its ledger marked cleaned at 10:58:49 UTC;
+its timer and cleanup service are inactive. Earlier retained disks were untouched.
+The next diagnostic requirement is a bounded, attested worker startup status
+that distinguishes image loading, network probes and service initialization
+without publishing raw logs. No live session or recovery success is claimed.

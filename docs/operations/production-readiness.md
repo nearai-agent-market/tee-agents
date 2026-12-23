@@ -5,7 +5,7 @@ fresh-worker recovery**, with no endurance run. The original 50-session check is
 deferred. The v3 benchmark profile identifies the reduced target explicitly;
 existing v2 manifests and results remain fixed at 50. Neither live check has passed.
 
-Latest cloud result, 2026-12-23: the fresh eleven-session attempt `0ffa8ffc`, using
+Latest eleven-session cloud result, 2026-12-23: the fresh attempt `0ffa8ffc`, using
 the unchanged `9c99a2d` service images, reached `FUNCTIONAL_DEADLINE` at
 10:41:46 UTC with zero admissions. The corrected driver waited through transient
 incomplete inventory coverage, but all twelve children remained `booting`. The
@@ -16,6 +16,13 @@ confirmed absent: twelve unused children, control and backup.
 The earlier `452dcb27` attempt's fourteen resources are confirmed absent. Earlier
 failed tests retain 18 stopped CVMs and 360 GB of potentially billable disks.
 Live continuation and 11-session readiness remain unproven.
+
+A subsequent one-worker startup check (`689f98b4`) also failed to reach readiness
+within its original limit. VM boot and sealed configuration delivery succeeded,
+but the worker TLS endpoint remained unavailable. Container uptime observations
+indicate a supervisor restart while the verifier stayed up; they do not establish
+the underlying startup error. The unused worker is confirmed absent and its
+cleanup timer is inactive. No agent job, inference call or Market effect ran.
 
 This is a preproduction implementation, not a deployed confidential hosting service. `src/services/control-main.ts` and `src/services/worker-env.ts` assemble the trusted services with explicit release and storage configuration; the separate `src/control/server.ts` development entry point requires local mode. Local tests, real OpenCode/Chromium execution against synthetic services, simulated attestation, and unit benchmark fixtures establish functional behavior only. They do not establish confidential deployment, production durability, latency targets or live acceptance for either target.
 
