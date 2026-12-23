@@ -237,6 +237,10 @@ cancelled and its cleanup completed. Both cleanup ledgers are terminal. The earl
 
 The local eleven-session simulation remains a pass with the evidence limits above.
 This live attempt provides no concurrency, agent-output, checkpoint or recovery
-acceptance. The original fifty-session check remains deferred. Public source
-publication is also pending: GitHub accepted an empty signed baseline on `main`,
-but publication of the full code has not yet been confirmed.
+acceptance. The original fifty-session check remains deferred.
+
+Source is now published on `codex/confidential-agent-platform` in
+[draft PR #1](https://github.com/nearai-agent-market/tee-agents/pull/1). GitHub
+verified the signature of published head `d09a89cc549ad167bc10698c9f970b46e8cfdb09`.
+Default `main` remains an empty signed baseline; the implementation is not merged.
+This publication does not establish deployment, successful live sessions or recovery.
