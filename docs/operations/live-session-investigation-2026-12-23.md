@@ -1,0 +1,191 @@
+# Session and recovery investigation — 2026-12-23
+
+This record distinguishes individual startup, inference and storage checks from end-to-end session acceptance. For current gates, see [production readiness](production-readiness.md).
+
+A [one-worker live startup preflight](live-worker-preflight-2026-12-22.md) passed on
+2026-12-22 with native TLS, full vendor attestation, exact sealed configuration,
+and measured runtime/browser/network startup gates. The empty worker was deleted.
+That result does not cover assigned agent work, inference, Market, recovery or
+50-session acceptance. A separate empty control CVM subsequently passed native
+TLS, vendor attestation, exact sealed configuration and Market MCP discovery.
+
+Separate [service interoperability checks](live-service-preflight-2026-12-22.md)
+passed one public NEAR completion with its provider TEE receipt, control startup,
+an operational cloud S3 probe and authenticated Market worker-tool discovery. These checks do
+not establish an end-to-end session or approve the complete inference serving
+trust scope for private customer data.
+
+A subsequent public-fixture test admitted two simultaneous turns on distinct
+verified Phala workers. Both turns were interrupted before a checkpoint was
+committed; fresh-worker recovery was therefore not attempted. The failed
+checkpoint guard retained the assigned workers and their control/storage
+dependencies. This is a failed functional test, not successful concurrency or
+recovery acceptance. The interruption timing matched a configured two-minute
+boundary, but timing alone does not establish the failure's cause. Neither turn
+was replayed. All four CVMs were subsequently confirmed stopped with their
+80 GB of disks retained: two assigned workers, their control service and their
+backup service. No recovery of the failed checkpoints is claimed. The original
+control shutdown remained uncertain; a separately journaled graceful shutdown
+was accepted after fresh ownership, idle-state and zero-active-work checks.
+Neither request permits restarting or deleting the retained resources.
+
+The latest local cross-service integration passed two parallel OpenCode sessions,
+fresh-worker continuation and real restic backup/restore with a single backup
+slot. Its cloud provider, attestation and inference remain synthetic. Commit
+`2e5f817` passed 840 tests with zero skips, type checking, build and the publication
+scan. The checkpoint queue and scoped gateway/turn diagnostics were subsequently
+deployed in the fresh public-fixture test below. A failure during checkpointing cannot overwrite the separately
+recorded original turn failure; all diagnostic fields exclude raw content.
+
+A fresh cloud test using the earlier `f96bbd6` images failed at its 17-minute
+startup cutoff. Phala reported a booted CVM, but exact-image container metadata
+showed the control process restarting with exit code 1 while the verifier was
+running. The test never reached verified service health or submitted an agent
+turn. Cleanup retained the controller and its dependent backup because it
+could not verify the control's child ledger. Both new CVMs were then confirmed
+stopped with their 40 GB of disks retained; the exact paired cleanup timers
+were suspended under a separate preservation plan. No child absence or checkpoint
+recovery is claimed. Together, the two failed tests retain six stopped CVMs
+and 120 GB of disks.
+
+On 2026-12-23, local tests of that exact control image found that UID 1000
+cannot traverse its root-owned source directories; the same module imports
+successfully as root. This is a confirmed image defect, although the original
+guest exception was not collected. Commit `7866f54` normalizes public source
+and package permissions inside both trusted service images while preserving
+root ownership. Its import regression rejects the broken images. Fresh exact-commit images
+passed actual Node 24.22.1 and UID 1000 imports from a deliberately restrictive
+build context, and an independent archive audit confirmed source bytes, final
+permissions and absence of private application files or credential environment
+values. The corrected images subsequently passed verified cloud controller
+startup and worker readiness, as described below. These results do not replace
+the failed cloud session test.
+
+A fresh test on 2026-12-23 passed verified controller startup at 00:30 UTC and
+admitted two overlapping turns on distinct verified workers at 00:38 UTC. Both
+turns were interrupted after approximately 122 seconds; neither committed a
+checkpoint, and recovery was not attempted. One checkpoint recorded
+`capture/BACKUP_CAPACITY`: the configured single backup slot rejected a concurrent
+checkpoint instead of queuing it. That explains this checkpoint error, not the
+original turn interruptions, whose underlying errors were not retained by the
+deployed code. The Node.js prompt hint and authenticated NEAR provenance
+configuration were present. Neither turn was replayed.
+
+At 00:43 UTC, the controller, two assigned workers and dependent backup were
+confirmed stopped with their 80 GB of disks preserved. The never-assigned spare
+was independently confirmed absent. The exact cleanup timers and services were
+suspended. Together with the earlier failed tests, ten stopped CVMs retain
+200 GB of disks; retained bytes do not establish checkpoint recovery. No
+50-session acceptance or successful live cloud agent completion is claimed.
+
+At 01:29 UTC, a fresh `2e5f817` deployment again admitted two overlapping turns
+on distinct verified workers. Both recorded an upstream inference failure
+(`INFERENCE_UPSTREAM`, HTTP 502) about 6.5 seconds after admission, followed by
+`wait/OPERATION_TIMEOUT` at approximately 121 seconds. Both checkpoint transfers
+then recorded `capture/TRANSFER_UNCERTAIN`; no committed checkpoint or recovery
+was observed. The underlying SDK failure remains unidentified. The four owned
+dependencies were confirmed stopped at 01:35 UTC, retaining another 80 GB; the
+unused spare was confirmed absent and exact cleanup watchdogs were suspended.
+All fourteen retained CVMs are stopped, with 280 GB of disks still retained and
+potentially billable. No failed turn was replayed. This does not satisfy live
+agent completion, recovery or 50-session acceptance.
+
+Subsequent local changes retain finite SDK fetch failure codes, expose bounded
+operator-only thread receipt totals, and refresh a checkpoint channel before a
+POST when its remaining identity lifetime cannot cover the request window.
+An optional trusted turn timeout preserves the existing default and requires
+parent RPC headroom when explicitly configured. All 879 tests pass with zero
+skips, together with type checking and build. The assembled local two-session
+and fresh-worker continuation test also passes, using real OpenCode, TLS/mTLS
+and restic with synthetic inference, attestation and cloud provisioning. These
+changes were included in the later `4a852c1` cloud deployment. They do not
+establish the cause of the earlier failed run or successful live recovery.
+
+The subsequent Market report-receipt change passes all 906 local tests with
+zero skips, type checking and build, including an independent 36-test review.
+It retains the exact submitted Markdown digest and acknowledged timestamp,
+and exposes them through a scoped operator route with a final active-lease
+check. This receipt is not an upstream stored-content hash or buyer acceptance;
+independent MCP outcome observation and the live Market driver remain required.
+
+A separate local test of the exact deployed controller image made one public,
+tool-free NEAR request with the same configured policy. It failed after 7.4
+seconds with SDK code `provenance.verification_failed`, before any response or
+receipt verification. Its container was confirmed removed. This identifies the
+deployment-policy verification stage for that request, but the SDK's generic
+callback wrapper does not identify the underlying cause or retroactively prove
+the cloud failure. No verification requirement was relaxed.
+A subsequent verification-only SDK call in that image exposed the nested
+`INFERENCE_POLICY` error: the configured deployment approval rejected the
+reported deployment. It made zero completion requests, and its container was
+confirmed removed. A subsequent public metadata observation passed the official
+hardware, TLS and GPU checks: the gateway and both model base configurations
+still match their existing pins, but both models report a newer dynamic Compose
+commit, file digest and selected service set, followed by an `nginx` restart.
+Both differences reject the old policy. The newer proxy image's official build
+provenance also verified. These observations identify the current mismatch,
+not retrospective proof of the earlier cloud failure or production approval.
+
+A separate public-test policy now pins that exact new configuration/build and
+one explicit `nginx` restart. Optional ordered restart approvals preserve strict
+rejection when omitted; the change passes all 912 local tests with zero skips,
+type checking and build, plus independent focused review. The official SDK's
+verification-only call using that policy passed in 7.889 seconds with zero
+completion requests. This establishes current attestation/provenance compatibility
+for the public diagnostic, not an agent turn, private-data approval or live recovery. A subsequent
+local OpenCode turn using this policy completed in 66.415 seconds with four
+verified responses, 19,188 total tokens and 1,733 completion tokens. Independent offline checks confirmed all three
+requested file writes and read-backs, the verdict and the final-answer markers. Quiescence,
+gateway settlement and owned-resource cleanup were confirmed. That local agent
+runtime was unattested, so the result does not establish cloud recovery or
+50-session acceptance.
+
+The subsequent `4a852c1` cloud controller passed verified health at 02:51 UTC.
+Two distinct workers accepted overlapping turns at 02:58:50 and 02:58:51 UTC.
+Both advanced to `awaiting_checkpoint`, then became interrupted. Their first
+recorded failures are `capture/TRANSFER_UNCERTAIN`; neither has a recorded
+turn or inference failure. This does not independently establish correct agent
+output: the captured history exposes only message identifiers, timestamps and
+status, and no checkpoint file observations were produced.
+
+The transfer error currently omits which request failed and its transport cause.
+The deployed storage connection uses a 30-second request limit, while controller
+backup work has a 300-second deadline including its queue. This is a possible
+failure mechanism, not a proven cause for either request. No uncertain transfer
+or agent turn was retried. At 03:05 UTC all four dependencies were independently
+confirmed stopped with their disks retained; the exact paired cleanup timers
+were suspended under the preservation record.
+
+New local diagnostics retain the exact transfer action and a finite native
+failure cause without changing the public `TRANSFER_UNCERTAIN` error or retrying
+the request. An actual TLS regression records `commit/timeout`, preserves the
+dirty worker and local snapshot, and keeps the outcome uncertain even if the
+server later completes its backup. Legacy records receive no inferred cause.
+All 933 local tests pass with zero skips, together with type checking and build;
+this does not retrospectively identify the failed cloud requests.
+
+The separate operator inventory-refresh and shutdown-ownership changes pass
+924 local tests with zero skips, type checking and build, including independent
+review of actual HTTPS shutdown and delayed SQLite writes. Inventory refresh
+shares the existing observer, cadence and backoff while draining; failed shutdown
+retains database ownership. These changes were not in the live test images.
+
+An independent local OpenCode/NEAR diagnostic received four HTTP 200 SSE
+responses, all rejected before receipt verification. A separate public format
+probe exposed cumulative usage updates that the parser did not support. The
+parser now accepts bounded, monotonic cumulative usage with a required final
+count; the captured stream passes offline without changing its bytes. Earlier
+fresh probes failed before returning a response with the official
+SDK code `provenance.image_request_failed`. A read of the required public GitHub
+endpoint then confirmed HTTP 403 with exhausted unauthenticated quota. The
+trusted gateway now supports the SDK's authenticated provenance reads without
+changing verification policy. A new live public SSE request passed provenance,
+parser and provider TEE receipt checks. A subsequent local OpenCode turn received
+four verified responses but did not complete before its diagnostic request cap.
+A later fresh diagnostic completed in about 59 seconds with four verified
+responses. Independent offline checks confirmed the three requested workspace
+files, successful read-backs and the expected final-answer markers; local
+cleanup passed. This proves local OpenCode/live NEAR interoperability. Live
+cloud agent completion, fresh-worker recovery and 50-session acceptance remain
+unproven.
+
