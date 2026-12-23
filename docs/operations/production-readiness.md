@@ -55,8 +55,26 @@ root ownership. Its import regression rejects the broken images. Fresh exact-com
 passed actual Node 24.22.1 and UID 1000 imports from a deliberately restrictive
 build context, and an independent archive audit confirmed source bytes, final
 permissions and absence of private application files or credential environment
-values. This is local image validation; the corrected images still need a
-successful cloud test. These results do not replace the failed cloud session test.
+values. The corrected images subsequently passed verified cloud controller
+startup and worker readiness, as described below. These results do not replace
+the failed cloud session test.
+
+A fresh test on 2026-12-23 passed verified controller startup at 00:30 UTC and
+admitted two overlapping turns on distinct verified workers at 00:38 UTC. Both
+turns were interrupted after approximately 122 seconds; neither committed a
+checkpoint, and recovery was not attempted. One checkpoint recorded
+`capture/BACKUP_CAPACITY`: the configured single backup slot rejected a concurrent
+checkpoint instead of queuing it. That explains this checkpoint error, not the
+original turn interruptions, whose underlying errors were not retained by the
+deployed code. The Node.js prompt hint and authenticated NEAR provenance
+configuration were present. Neither turn was replayed.
+
+At 00:43 UTC, the controller, two assigned workers and dependent backup were
+confirmed stopped with their 80 GB of disks preserved. The never-assigned spare
+was independently confirmed absent. The exact cleanup timers and services were
+suspended. Together with the earlier failed tests, ten stopped CVMs retain
+200 GB of disks; retained bytes do not establish checkpoint recovery. No
+50-session acceptance or successful live cloud agent completion is claimed.
 
 An independent local OpenCode/NEAR diagnostic received four HTTP 200 SSE
 responses, all rejected before receipt verification. A separate public format

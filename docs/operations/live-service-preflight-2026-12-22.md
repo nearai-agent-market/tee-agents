@@ -3,7 +3,42 @@
 These are separate, bounded interoperability checks. They do not establish an
 end-to-end agent session, session recovery or 50-session readiness.
 
-## Latest functional result and retained resources
+## Latest follow-up: 2026-12-23
+
+Fresh control and worker images built from `7866f54` passed verified controller
+startup at 00:30 UTC. Two workers subsequently passed attestation, exact sealed
+configuration and runtime readiness. At 00:38 UTC the driver admitted two turns
+on distinct workers and observed overlapping inflight requests. Transient worker
+bootstrap errors preceded readiness; running container metadata alone was not
+used to admit work.
+
+Both turns were interrupted after approximately 122 seconds. No completed output
+or committed checkpoint was observed, so fresh-worker recovery was not attempted.
+The recorded checkpoint error for one thread was `capture/BACKUP_CAPACITY`.
+The backup implementation rejected a different thread immediately when its
+single configured slot was occupied. This explains that finite checkpoint error,
+not the original turn interruption: the deployed history retained only message
+identity, status and creation time, and checkpoint failure masked the underlying
+turn exception. The approved prompts included the Node.js/no-Python hint.
+
+The failed checkpoint guard retained both assigned workers and their control
+and storage dependencies. Both local drivers ended. At 00:43 UTC, a separate
+guarded operation confirmed all four CVMs stopped with unchanged 20 GB disks,
+and the exact full-UUID cleanup timers and services were confirmed inactive.
+The unused spare had been independently confirmed absent before retention.
+No failed turn was replayed and no assigned worker was deleted or restarted.
+Combined with earlier tests, ten stopped CVMs retain 200 GB of disks. Disk
+retention is not recovery proof, and the parent cleanup remains incomplete.
+
+Separately, commit `d5d4342` adds an operator-only reader for a completed scoped
+Market message acknowledgment. Its active lease, assignment, generation and
+final output fences passed 809 tests with zero skips, type checking, build and
+publication scanning. It is not in the live test images and does not establish
+an independently observed Market outcome. A separate read-only MCP observer has
+21 synthetic tests; its live lifecycle and exact-expectation assembly remain
+unwired.
+
+## Earlier functional result and retained resources
 
 A later public-fixture test admitted two simultaneous turns on distinct verified
 Phala workers. Both were interrupted before a checkpoint was committed. Neither
@@ -49,8 +84,8 @@ both new CVMs stopped with unchanged 20 GB disks. It submitted one graceful
 shutdown per target, confirmed the controller stopped before stopping its backup,
 and retained both disks. The exact paired cleanup timers and services were
 suspended after both local drivers ended and an immutable preservation plan
-was recorded. The four previously stopped resources were untouched. Six CVMs
-now remain stopped with 120 GB retained. Child absence is not inferred from
+was recorded. The four previously stopped resources were untouched. At that
+point, six CVMs were stopped with 120 GB retained. Child absence is not inferred from
 missing local test artifacts, and the parent has not been marked cleaned.
 
 Later local changes in `5e2b6c2` and `9c6a4bd` preserve unresolved Market effects
@@ -74,7 +109,8 @@ correctly rejects the broken candidates. Both fresh images passed the corrected 
 checks of executable entrypoints, when built from deliberately restrictive
 `0600`/`0700` source exports. An independent archive audit verified all image
 layer digests, selected source/package/tool bytes and final public application
-permissions. This remains local image validation, not a successful cloud run.
+permissions. The subsequent cloud test above reached verified controller and
+worker readiness but failed before agent completion and recovery.
 
 ## Control service on Phala
 
