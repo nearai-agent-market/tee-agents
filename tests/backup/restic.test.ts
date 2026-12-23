@@ -52,6 +52,21 @@ test('different thread restore, canceled save and credential-bearing repository 
   await assert.rejects(unsafe.save(scope, root, guard()), /repository/); assert.equal(calls, 0);
 });
 
+test('two overlapping thread backups complete and restore with one actual restic slot', { skip: !existsSync(binary), timeout: 120_000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'tee-backup-parallel-')); t.after(() => rm(root, { recursive: true, force: true }));
+  // Real repositories require stable per-thread passwords across save and restore.
+  const passwords = new Map<string, string>();
+  const stable = new ResticBackups({ repository: new DirectoryBackupRepository(join(root, 'stable-backup')), keys: { password: async value => {
+    let password = passwords.get(value.threadId); if (!password) { password = randomBytes(32).toString('hex'); passwords.set(value.threadId, password); } return password;
+  } }, binary, maxParallel: 1, timeoutMs: 60_000 });
+  const inputs = await Promise.all(['one', 'two'].map(async threadId => { const source = join(root, threadId); await mkdir(source); await writeFile(join(source, 'state.txt'), threadId); return { scope: { tenantId: 'tenant', threadId }, source }; }));
+  const receipts = await Promise.all(inputs.map(item => stable.save(item.scope, item.source, guard())));
+  await Promise.all(inputs.map(async (item, index) => {
+    const restored = join(root, 'restored-' + item.scope.threadId); await stable.restore(item.scope, receipts[index]!, restored, guard());
+    assert.equal(await readFile(join(restored, 'state.txt'), 'utf8'), item.scope.threadId);
+  }));
+});
+
 test('failed remote purge keeps deletion pending even when snapshots are gone', async () => {
   let purge = 0;
   const backups = new ResticBackups({ repository: { location: async () => ({ repository: '/synthetic-backup/thread-a', environment: {} }), purgeAndConfirm: async () => { purge++; throw new Error('simulated unavailable backend'); } }, keys: { password: async () => randomBytes(32).toString('hex') }, runner: async () => ({ code: 0, output: '[]' }) });

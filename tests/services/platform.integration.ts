@@ -58,7 +58,7 @@ const content = new ThreadContentStore(path.join(directory, 'content'));
 const files = new FileCheckpointStore(path.join(directory, 'canonical-snapshots'));
 const registry = new PackageRegistry(path.join(directory, 'registry'), imageDigest);
 const backupPassword = randomBytes(32).toString('hex');
-const backups = new ResticBackups({ repository: new DirectoryBackupRepository(path.join(directory, 'independent-backup')), keys: { password: async () => backupPassword }, binary: path.resolve('.tools/bin/restic'), timeoutMs: 120000 });
+const backups = new ResticBackups({ repository: new DirectoryBackupRepository(path.join(directory, 'independent-backup')), keys: { password: async () => backupPassword }, binary: path.resolve('.tools/bin/restic'), timeoutMs: 120000, maxParallel: 1 });
 const token = randomBytes(32).toString('hex');
 const workers = new Map<string, { guest: WorkerBootstrap; root: string; network: string }>();
 const createdNetworks = new Set<string>();

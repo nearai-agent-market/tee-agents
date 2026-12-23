@@ -90,6 +90,8 @@ This structural example deliberately contains invalid approval placeholders. It 
 
 The backup mount must exist as a persistent filesystem in `/proc/self/mountinfo`, and its device must differ from every primary data root. A second directory, Docker overlay or tmpfs is rejected. This check establishes a separate mount; it does **not** prove independent hardware, durable replication, deletion of remote retained versions, or disaster recovery. Those properties require evidence from the deployed storage operator and a restore test. Pin both dstack key epochs according to the recovery plan; the example zeros are not an epoch recommendation. DirectoryBackupRepository is appropriate here only when its explicit mount has those reviewed properties.
 
+`backup.maxParallel` bounds running backup operations. Up to 100 additional operations wait in a bounded queue, including operations for an already-busy thread; unrelated threads may use free slots. One `backup.timeoutMs` deadline covers queue wait, key/repository setup and commands. Cancellation removes queued work before it accesses keys or storage. A cancelled running operation retains its concurrency slot and thread exclusion until its underlying work settles, and no command is retried automatically. `BACKUP_CAPACITY` now means the waiting queue is full; merely occupying all running slots queues the next checkpoint. Timeout, queue exhaustion or backup failure still prevents checkpoint acknowledgment and preserves the assigned worker.
+
 The referenced private files have these contracts:
 
 | File | Required contents |
