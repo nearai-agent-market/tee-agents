@@ -5,6 +5,7 @@ import { discoverMarket, validateSchemaValue } from './discovery.ts';
 import { MarketError, marketRequire, marketSignal, record, safeMarketError } from './errors.ts';
 import { toolPayload } from './transport.ts';
 import { validateMessageReceipt } from './message-receipt.ts';
+import { reportAcknowledgment } from './report-receipt.ts';
 import type { ArtifactRecord, MarketContext, MarketDependencies, MarketLimits, MarketScope, MarketTool, McpTool } from './types.ts';
 
 const STATUSES = ['in_progress', 'submitted', 'accepted', 'cancelled', 'disputed', 'dispute_resolved'];
@@ -82,6 +83,11 @@ export class MarketGateway {
     marketRequire(record(args), 'MARKET_REQUEST');
     // The local schemas contain no assignment, tenant, job, token or URL routing fields.
     validateSchemaValue(LOCAL_TOOLS[name as MarketTool].inputSchema, args);
+    // Rust accepts Unicode scalar strings. Reject unpaired UTF-16 surrogates
+    // before creating/claiming an intent, rather than discovering a byte
+    // identity mismatch after an upstream mutation.
+    if (name === 'market_submit_deliverable') marketRequire(typeof args.markdown === 'string'
+      && Buffer.from(args.markdown, 'utf8').toString('utf8') === args.markdown, 'MARKET_REQUEST');
     marketRequire(Buffer.byteLength(JSON.stringify(args)) <= this.limits.maxReportBytes + 16 * 1024, 'MARKET_LIMIT');
     marketRequire(this.operations < this.limits.maxConcurrentOperations, 'MARKET_LIMIT');
     this.operations++;
@@ -345,6 +351,7 @@ export class MarketGateway {
       }
       const response = await this.invoke(context.guard, name, upstream);
       if (tool === 'market_send_message') return messageReceipt(context, args.body, response);
+      if (tool === 'market_submit_deliverable') return reportAcknowledgment(context.assignmentId, upstream.deliverable_markdown, response);
       return { recorded: true };
     });
   }

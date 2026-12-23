@@ -40,6 +40,23 @@ for a future deployment; neither recovers diagnostics that the old images did
 not record. The checkpoint refresh fix preserves existing deadlines and does
 not prove why the live transfers timed out.
 
+At 01:56 UTC, a separate local container test used the exact deployed `2e5f817`
+controller image and its production inference adapter with the same configured
+policy. Its single public, tool-free request failed after 7.432 seconds with
+SDK code `provenance.verification_failed`; no response or receipt was obtained.
+Only finite diagnostic metadata was retained, and the owned container was
+confirmed absent. The SDK uses this code for a non-SDK error thrown by the
+deployment callback; it does not by itself establish a GitHub access failure,
+a missing image dependency or a changed deployment. This is a local diagnostic,
+not an agent session or retrospective proof of the cloud failure's cause.
+
+A subsequent call to the official SDK's read-only `verify(model)` in the same
+image failed after 7.444 seconds with the nested cause `INFERENCE_POLICY`.
+It used unchanged production options and verifier callbacks, made zero
+completion calls, and confirmed its container absent afterward. This establishes
+an exact deployment-approval rejection in that diagnostic; it does not identify
+which measured field differs or approve replacement policy values.
+
 ### Earlier 00:38 UTC test
 
 Fresh control and worker images built from `7866f54` passed verified controller

@@ -101,6 +101,26 @@ and restic with synthetic inference, attestation and cloud provisioning. These
 changes have not been deployed and do not establish the cause of the failed
 cloud run or successful live recovery.
 
+The subsequent Market report-receipt change passes all 906 local tests with
+zero skips, type checking and build, including an independent 36-test review.
+It retains the exact submitted Markdown digest and acknowledged timestamp,
+and exposes them through a scoped operator route with a final active-lease
+check. This receipt is not an upstream stored-content hash or buyer acceptance;
+independent MCP outcome observation and the live Market driver remain required.
+
+A separate local test of the exact deployed controller image made one public,
+tool-free NEAR request with the same configured policy. It failed after 7.4
+seconds with SDK code `provenance.verification_failed`, before any response or
+receipt verification. Its container was confirmed removed. This identifies the
+deployment-policy verification stage for that request, but the SDK's generic
+callback wrapper does not identify the underlying cause or retroactively prove
+the cloud failure. No verification requirement was relaxed.
+A subsequent verification-only SDK call in that image exposed the nested
+`INFERENCE_POLICY` error: the configured deployment approval rejected the
+reported deployment. It made zero completion requests, and its container was
+confirmed removed. The mismatching field still requires a separate metadata
+comparison; this result does not authorize accepting new measurements.
+
 An independent local OpenCode/NEAR diagnostic received four HTTP 200 SSE
 responses, all rejected before receipt verification. A separate public format
 probe exposed cumulative usage updates that the parser did not support. The

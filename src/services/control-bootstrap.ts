@@ -26,6 +26,7 @@ import { createOperatorHandler, OperatorPoolService, type OperatorAuthenticator 
 import { createOperatorCheckpointHandler } from '../control/operator-checkpoints.ts';
 import { createOperatorEffectsHandler } from '../control/operator-effects.ts';
 import { createOperatorMessageReceiptHandler } from '../control/operator-message-receipt.ts';
+import { createOperatorReportReceiptHandler } from '../control/operator-report-receipt.ts';
 import { createOperatorInferenceHandler } from '../control/operator-inference.ts';
 import type { GatewayRecords } from './gateway-records.ts';
 import type { DurableMarketRecords } from '../market/adapters.ts';
@@ -42,7 +43,7 @@ export interface ControlBootstrapOptions {
   stagingDirectory: string;
   provider: WorkerProvider;
   pool: Pick<WarmPoolController, 'tick' | 'close'>;
-  operator?: { auth: OperatorAuthenticator; journal: ProvisionJournal; template: PhalaTemplate; assignments?: RequestListener; messageReceipts?: Pick<DurableMarketRecords, 'getResult'>; inferenceEvidence?: Pick<GatewayRecords, 'summarizeInferenceEvidence'> };
+  operator?: { auth: OperatorAuthenticator; journal: ProvisionJournal; template: PhalaTemplate; assignments?: RequestListener; messageReceipts?: Pick<DurableMarketRecords, 'getResult'>; reportReceipts?: Pick<DurableMarketRecords, 'getResult'>; inferenceEvidence?: Pick<GatewayRecords, 'summarizeInferenceEvidence'> };
   /** Complete account inventory, including external CVMs, must be refreshed before provisioning. */
   refreshInventory(): Promise<void>;
   release: PoolRelease;
@@ -79,6 +80,7 @@ export function createControlBootstrap(options: ControlBootstrapOptions, atteste
     operator = createOperatorHandler({ auth: options.operator.auth, pool, checkpoints: createOperatorCheckpointHandler({ auth: options.operator.auth, store: options.store, files: options.files, signal: lifetime.signal }),
       effects: createOperatorEffectsHandler({ auth: options.operator.auth, store: options.store, signal: lifetime.signal }),
       ...(options.operator.messageReceipts === undefined ? {} : { messageReceipt: createOperatorMessageReceiptHandler({ auth: options.operator.auth, store: options.store, records: options.operator.messageReceipts, signal: lifetime.signal }) }),
+      ...(options.operator.reportReceipts === undefined ? {} : { reportReceipt: createOperatorReportReceiptHandler({ auth: options.operator.auth, store: options.store, records: options.operator.reportReceipts, signal: lifetime.signal }) }),
       ...(options.operator.inferenceEvidence === undefined ? {} : { inference: createOperatorInferenceHandler({ auth: options.operator.auth, store: options.store, records: options.operator.inferenceEvidence, signal: lifetime.signal }) }),
       ...(options.operator.assignments === undefined ? {} : { assignments: options.operator.assignments }) });
   }
