@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, rename } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
 import { provisionCvm, commitCvmProvision, deleteCvm, getCvmInfo, getComposeHash, type AppCompose, type ProvisionCvmRequest, type CommitCvmProvisionRequest } from '@phala/cloud';
 import { parse as parseYaml } from 'yaml';
 import type { WorkerProvider } from '../core/contracts.ts';
@@ -180,6 +181,7 @@ export class PhalaWorkerProvider implements WorkerProvider {
   readonly #hash: string;
   readonly #timeoutMs: number;
   readonly #pending = new Map<string, Promise<{ workerId: string }>>();
+  readonly #destroying = new Map<string, Promise<void>>();
   constructor(options: { api: PhalaApi; journal: ProvisionJournal; template: PhalaTemplate; timeoutMs?: number }) {
     this.#api = options.api;
     this.#journal = options.journal;
@@ -253,11 +255,26 @@ export class PhalaWorkerProvider implements WorkerProvider {
   }
   async destroy(workerId: string): Promise<void> {
     workerId = canonicalManagementId(workerId);
+    const pending = this.#destroying.get(workerId);
+    if (pending) return pending;
+    const result = this.#destroy(workerId).finally(() => this.#destroying.delete(workerId));
+    this.#destroying.set(workerId, result);
+    return result;
+  }
+  async #destroy(workerId: string): Promise<void> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.#timeoutMs);
     try {
       await cloudOperation(controller.signal, () => this.#api.destroy(workerId, controller.signal));
-      invariant(await cloudOperation(controller.signal, () => this.#api.findById(workerId, controller.signal)) === null, 'PHALA_DELETE_UNCONFIRMED', 'Phala still reports the worker after deletion.', 503);
+      // Delete acceptance is asynchronous. Submit once, then use read-only
+      // confirmation within the original operation deadline. Concurrent pool
+      // cleanup and suspension share this operation for the exact canonical VM.
+      for (;;) {
+        const worker = await cloudOperation(controller.signal, () => this.#api.findById(workerId, controller.signal));
+        if (worker === null) return;
+        invariant(canonicalManagementId(worker.id) === workerId, 'PHALA_WORKER_IDENTITY', 'Deletion observation returned another management worker.');
+        await pause(1000, undefined, { signal: controller.signal });
+      }
     }
     catch { throw new PlatformError('PHALA_DELETE_UNCONFIRMED', 'Worker deletion failed or timed out; keep it unavailable and retry reconciliation.', 503); }
     finally { clearTimeout(timer); }

@@ -74,6 +74,11 @@ Source-only packages are supported. Packages requiring dependency installation r
 
 The current live acceptance target is a short functional check of **11 distinct sessions** doing real work concurrently on Phala workers, verified NEAR inference, and one fresh-worker restore preserving conversation and files. The default overlap is one second; no endurance run is required. The user deferred the original 50-session check on 2026-12-23. The two targets have separate frozen benchmark profiles; passing 11 does not establish 50-session capacity. A synthetic benchmark passing locally cannot satisfy either gate. See the [production readiness requirements](docs/operations/production-readiness.md).
 
+The current diagnostic tests hosting with public source fixtures. Market sessions
+and assignments are deferred and are not required for this hosting check. Passing
+it would establish the tested lifecycle, not Red Timmy report quality or the full
+production benchmark.
+
 ## Boundaries and operational limits
 
 - Agent code, shell tools and the browser are untrusted. Their container must have no direct internet access, cloud credentials, Docker socket or dstack socket. Production egress policy is still a deployment obligation.

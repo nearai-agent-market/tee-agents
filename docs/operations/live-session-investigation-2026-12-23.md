@@ -431,3 +431,74 @@ preserving 80 GB of disks. The unused spare was confirmed absent, and both exact
 cleanup timers and services are inactive. Earlier retained resources are
 unchanged: 35 owned CVMs are stopped with 700 GB of potentially billable disks.
 No failed turn was replayed, and retained disks do not establish session recovery.
+
+A focused public-fixture storage check then passed using the fixed controller
+candidate as a local container against a fresh Phala-hosted S3 backend. Actual
+restic capture/check, restoration after deleting the fixture's primary copy,
+byte comparison and complete test-prefix purge finished in 33.7 seconds. Its
+container was confirmed absent. An earlier disposable probe failed without a
+detailed result; its prefix was not reused. This establishes container-to-cloud
+storage interoperability, not execution inside a TEE or agent-session recovery.
+
+Commit `6a5ff23` passed hosted verification and runtime integration. Both exact
+service images passed the extended import check and separate source/archive
+audits before publication. A fresh eleven-session run, `8d479679`, uses these
+images and the existing public inference policy, with unchanged operation and
+acceptance deadlines. Eleven workers were ready by 14:06:41 UTC, but the full
+twelve-worker pool was not ready with enough time left to begin the workload.
+The operator stopped the attempt before any thread was created or message sent.
+This is an incomplete startup attempt, not an eleven-session success. All twelve
+unused workers, control and backup were confirmed absent, and their exact cleanup
+timers and services are inactive. Earlier retained disks were untouched.
+
+The next hosting-only diagnostic uses an explicit `cold-start-23m-v1` timing
+profile: a 23-minute parent limit, a 20-minute functional limit and a 17-minute
+ordinary-work cutoff. Both existing three-minute cleanup reserves remain. The
+previous 20/17-minute profile and all recorded results are unchanged. This allows
+three more minutes for cold provisioning without changing individual turn,
+storage, inference or attestation limits, concurrency, checkpoint requirements or
+the frozen functional engine. All 169 affected offline operational tests pass
+without skips, along with strict type checking. This diagnostic is separate from
+the frozen production acceptance benchmark and does not change its thresholds.
+
+The user deferred Market integration testing on 2026-12-23. The active validation
+scope is hosting: eleven concurrent public-fixture sessions and one continuation
+on a fresh worker, preserving conversation and files. No Market session or
+assignment is needed for this check.
+
+Run `dad78403` used the explicit 23-minute profile. Eleven workers became ready,
+but Phala still reported the twelfth as processing with no instance identity at
+14:31:15 UTC. The operator stopped the attempt before any thread or message was
+created. All twelve unused workers, controller and storage were confirmed absent;
+their exact cleanup timers and services are inactive. No agent-session result was
+produced, and the earlier 35 stopped resources remain unchanged.
+
+The next explicit diagnostic, `warm-start-30m-v1`, separates the clocks: at most
+17 minutes for cold provisioning, then a 10-minute functional phase after the
+pool is ready. That phase includes the functional driver's unchanged three-minute
+cleanup reserve; the parent keeps another three minutes, for a 30-minute maximum.
+The run ends on completion. Startup performs read-only pool observations and
+records an immutable clock; cancelled or previously started phases cannot be
+replayed. The frozen engine still independently checks all twelve workers before
+admitting eleven sessions and requires completion, checkpoints and fresh-worker
+continuation. Earlier profiles and results are unchanged.
+
+
+Run `196818c0` reached all twelve ready workers at 14:57:18 UTC, after 754 seconds
+of cold startup. Eleven distinct workers overlapped in two observation sweeps;
+all eleven initial turns then completed and committed clean checkpoints. The
+system CA fix therefore also worked in the live controller's backup path.
+
+Recovery failed before fresh allocation. The first thread committed suspension,
+but the API returned `503 PHALA_DELETE_UNCONFIRMED`: Phala had accepted deletion
+and still reported the old worker on the immediate lookup. The unchanged
+functional driver correctly refused to resume while destruction was unconfirmed.
+This run proves eleven initial completions and checkpoints, not session recovery.
+
+The provider fix submits one deletion and polls the exact worker for confirmed
+absence within the existing operation deadline. Concurrent cleanup callers share
+that operation. Timeout, unknown errors and mismatched identities remain failures;
+checkpoint and lease checks are unchanged. All 28 provider tests and the full
+1,018-test suite pass without skips, along with type checking and build. A fresh
+live recovery check is still required. The failed run is undergoing guarded
+cleanup; no agent message is replayed.

@@ -318,16 +318,68 @@ test('deadline also bounds an SDK adapter that ignores abort', async t => {
   } finally { await f.close(); }
 });
 
-test('delete acceptance is not deletion confirmation; still-present workers stay unavailable', async () => {
+test('delete acceptance is not deletion confirmation; still-present workers stay unavailable at the original deadline', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const f = await fixture();
   try {
     await f.provider.provision('request-8');
     const remove = f.api.destroy;
     f.api.destroy = async () => { f.calls.deleted++; };
-    await assert.rejects(f.provider.destroy(workerId), /unavailable/);
+    const provider = new PhalaWorkerProvider({ api: f.api, journal: f.journal, template, timeoutMs: 20 });
+    const observed = deferred(), read = f.api.findById;
+    f.api.findById = async (...args) => { const result = await read(...args); observed.resolve(); return result; };
+    const rejection = assert.rejects(provider.destroy(workerId), { code: 'PHALA_DELETE_UNCONFIRMED' });
+    await observed.promise; t.mock.timers.tick(20); await rejection;
+    assert.equal(f.calls.deleted, 1);
     f.api.destroy = remove;
     await f.provider.destroy(workerId);
     await f.provider.destroy(workerId);
+  } finally { await f.close(); }
+});
+
+test('asynchronous deletion polls for absence and concurrent callers submit one canonical delete', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = await fixture();
+  try {
+    await f.provider.provision('async-delete');
+    const read = f.api.findById, first = deferred(); let reads = 0;
+    f.api.destroy = async id => { assert.equal(id, workerId); f.calls.deleted++; };
+    f.api.findById = async (...args) => { reads++; if (reads === 1) { first.resolve(); return read(...args); } return null; };
+    let completed = 0;
+    const pending = [f.provider.destroy(workerId), f.provider.destroy(dashedWorkerId)].map(p => p.then(() => { completed++; }));
+    await first.promise; await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(completed, 0); assert.equal(f.calls.deleted, 1);
+    t.mock.timers.tick(1000); await Promise.all(pending);
+    assert.equal(reads, 2); assert.equal(completed, 2); assert.equal(f.calls.deleted, 1);
+  } finally { await f.close(); }
+});
+
+test('deletion confirmation cannot outlive its deadline even when a read ignores abort', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = await fixture();
+  try {
+    const entered = deferred();
+    f.api.destroy = async () => { f.calls.deleted++; };
+    f.api.findById = async () => { entered.resolve(); return new Promise(() => {}); };
+    const provider = new PhalaWorkerProvider({ api: f.api, journal: f.journal, template, timeoutMs: 20 });
+    const rejected = assert.rejects(provider.destroy(workerId), { code: 'PHALA_DELETE_UNCONFIRMED' });
+    await entered.promise; t.mock.timers.tick(20); await rejected;
+    assert.equal(f.calls.deleted, 1);
+  } finally { await f.close(); }
+});
+
+test('unknown deletion outcomes and mismatched observations never become success or trigger another delete', async () => {
+  const f = await fixture();
+  try {
+    let reads = 0;
+    f.api.destroy = async () => { f.calls.deleted++; throw new Error('SDK request failed'); };
+    f.api.findById = async () => { reads++; return null; };
+    await assert.rejects(f.provider.destroy(workerId), { code: 'PHALA_DELETE_UNCONFIRMED' });
+    assert.equal(reads, 0); assert.equal(f.calls.deleted, 1);
+    f.api.destroy = async () => { f.calls.deleted++; };
+    f.api.findById = async () => ({ id: '550e8400e29b41d4a716446655440001', name: 'other', appId: 'aa'.repeat(20), status: 'running' });
+    await assert.rejects(f.provider.destroy(workerId), { code: 'PHALA_DELETE_UNCONFIRMED' });
+    assert.equal(f.calls.deleted, 2);
   } finally { await f.close(); }
 });
 
