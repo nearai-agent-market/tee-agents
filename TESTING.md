@@ -40,6 +40,10 @@ readable root-owned source and package files, and imports the sealed control mod
 and worker composition/configuration modules in containers with no network, no
 mounts, a read-only filesystem and all capabilities dropped. It also checks the
 executable worker entrypoints with `node --check`, without running their code.
+For the control image it also checks a root-owned, readable system CA bundle,
+parses its CA certificates and invokes the pinned restic binary. Node's bundled
+trust store does not supply trust roots to restic; local host backup checks can
+therefore pass while a container without `ca-certificates` rejects HTTPS storage.
 It never invokes a service entrypoint or reads credentials.
 Version/config inspection alone is insufficient: inaccessible source directories
 can pass those checks but prevent the service from loading. This is a local image

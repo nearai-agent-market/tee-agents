@@ -1,7 +1,8 @@
 # Build after scripts/install-check-tools.sh; approve the resulting immutable digest.
 FROM node@sha256:be8204d4bd327363357f532187b752ff62759c31bedf98e9e18fc08c9cbd605c
 WORKDIR /opt/tee-agents
-RUN apt-get update && apt-get install -y --no-install-recommends util-linux \
+# Restic uses the OS trust store; Node's bundled certificates do not cover it.
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates util-linux \
     && rm -rf /var/lib/apt/lists/*
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund

@@ -384,5 +384,50 @@ cancellation still reports `BACKUP_CANCELLED`; deadlines, slot ownership,
 checkpoint guards and preservation behavior are unchanged. Tests distinguish
 queue, key, initialization, upload and verification deadlines and reject late
 effects. All 1,015 tests pass without skips, along with type checking and build.
-These fixes are not yet deployed; backup cancellation and upstream HTTP 502 need
-focused live diagnosis before another eleven-session attempt.
+Those checks preceded deployment; the next focused run below identifies a backup
+failure phase without resolving the earlier upstream HTTP 502s.
+
+
+## Focused follow-up checks on the burst and deadline fixes
+
+Commit `81a25be` passed hosted verification and runtime integration. The assembled
+local eleven-session check also passed with all eleven turns completed,
+independent restic checkpoints and one fresh-worker continuation. It used the
+smaller actual runtime image; Phala, inference and attestation were synthetic.
+
+A separate public-fixture OpenCode diagnostic made five real NEAR inference
+requests and verified five receipts. The turn completed in 77.7 seconds, and all
+its local resources were removed. This establishes current local runtime/provider
+interoperability, not the cause of the cloud HTTP 502s or confidential runtime
+and recovery readiness. It used the existing public-diagnostic policy; private
+customer data approval remains absent.
+
+Both `81a25be` trusted service images were built from committed public files,
+checked as UID 1000, audited separately against source and archive layer digests,
+and published with immutable references. No private application files or
+credential environment values were present in those audited images.
+
+Run `0a9694b4` deployed these images for two sessions. All three workers became
+ready at 13:34 UTC. The two assigned threads each accumulated five verified NEAR
+inference receipts, but the work deadline expired without a confirmed completed
+result or committed checkpoint. Both workers recorded
+`capture/BACKUP_SNAPSHOTS_TIMEOUT`. This isolates the timeout to restic snapshot
+listing; inference receipts alone do not prove completion or output correctness.
+
+The exact deployed control image lacks `/etc/ssl/certs` and its system CA bundle.
+An actual restic subprocess in that image rejected a public HTTPS certificate
+with `x509: certificate signed by unknown authority`, without using credentials.
+Node's separate bundled roots explain why the Node storage probe did not detect
+this image defect. The control Dockerfile now installs `ca-certificates`, and the
+image regression checks a readable, root-owned bundle of valid CA certificates
+plus the pinned restic executable. The new regression rejects the old image.
+The rebuilt candidate passes that check as UID 1000 with 148 system CA
+certificates, along with service imports and executable checks. All 1,015 tests,
+type checking and build pass. This finding does not retroactively identify every
+earlier timeout or establish live recovery.
+
+The latest controller, two assigned workers and backup were confirmed stopped,
+preserving 80 GB of disks. The unused spare was confirmed absent, and both exact
+cleanup timers and services are inactive. Earlier retained resources are
+unchanged: 35 owned CVMs are stopped with 700 GB of potentially billable disks.
+No failed turn was replayed, and retained disks do not establish session recovery.

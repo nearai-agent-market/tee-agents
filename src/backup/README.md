@@ -2,6 +2,15 @@
 
 `ResticBackups` owns per-thread serialization, resource admission, restic execution and backup receipts. Restic performs encryption; a receipt is committed only after backup and repository check succeed. `DirectoryBackupRepository` supports an independent durable mounted filesystem. `S3BackupRepository` supports an explicitly configured general-purpose S3 bucket using the pinned official AWS SDK for deletion and restic for encrypted backup/restore.
 
+One operation deadline includes queueing, key lookup and every restic command.
+Its fixed diagnostic code identifies the stage that was pending, for example
+`BACKUP_QUEUE_TIMEOUT`, `BACKUP_KEY_TIMEOUT`, `BACKUP_INIT_TIMEOUT`,
+`BACKUP_SAVE_TIMEOUT` or `BACKUP_CHECK_TIMEOUT`. External cancellation remains
+`BACKUP_CANCELLED`. These codes contain no command output, repository path or
+credential. A timeout does not release an executor slot until underlying work
+settles, authorize a retry, or permit deleting a worker without a committed
+checkpoint.
+
 ```ts
 const repository = new S3BackupRepository({
   endpoint: 'https://reviewed-object-storage.example',

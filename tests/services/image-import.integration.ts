@@ -26,7 +26,8 @@ const docker = async (args: string[], timeout = 60_000): Promise<string> => {
 };
 const probe = `
 import assert from 'node:assert/strict';
-import { access, lstat, readdir } from 'node:fs/promises';
+import { access, lstat, readdir, readFile } from 'node:fs/promises';
+import { X509Certificate } from 'node:crypto';
 import { constants } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 assert.equal(process.version, 'v24.22.1');
@@ -45,13 +46,26 @@ async function check(p) {
   }
 }
 await check('src'); await check('package.json'); await check('package-lock.json');
+// Restic is a Go binary: Node's bundled roots do not supply its OS trust store.
+// The control image must ship a readable, immutable, nonempty system bundle.
+let systemCertificateAuthorities;
+if (process.argv[1] === 'control') {
+  const bundle = '/etc/ssl/certs/ca-certificates.crt';
+  await check(bundle);
+  const pem = await readFile(bundle, 'utf8');
+  const certificates = pem.match(/-----BEGIN CERTIFICATE-----[\\s\\S]*?-----END CERTIFICATE-----/g) ?? [];
+  assert(certificates.length > 0);
+  for (const certificate of certificates) assert.equal(new X509Certificate(certificate).ca, true);
+  systemCertificateAuthorities = certificates.length;
+  assert.match(execFileSync('/usr/local/bin/restic', ['version'], { timeout: 10000, maxBuffer: 65536, encoding: 'utf8' }), /^restic 0\\.20\\.0 /);
+}
 for (const entrypoint of ['src/services/worker-env.ts', 'src/services/worker-main.ts']) {
   execFileSync(process.execPath, ['--check', entrypoint], { timeout: 10000, maxBuffer: 65536, stdio: 'pipe' });
 }
 // worker-env.ts/worker-main.ts are executable entrypoints. Import only the
 // worker composition/configuration modules, which have no startup side effects.
 await Promise.all([import('./src/services/control-env.ts'), import('./src/services/worker-bootstrap.ts'), import('./src/services/worker-config.ts')]);
-console.log(JSON.stringify({ node: process.version, uid: process.getuid(), files, imports: true, entrypointsSyntaxChecked: true, rootOwned: true, agentWritable: false }));
+console.log(JSON.stringify({ node: process.version, uid: process.getuid(), files, imports: true, entrypointsSyntaxChecked: true, rootOwned: true, agentWritable: false, systemCertificateAuthorities }));
 `;
 const results: unknown[] = [];
 let stage = 'inspect';
@@ -71,11 +85,12 @@ try {
         'run', '--rm', '--pull', 'never', '--name', name, '--label', `tee-agents.image-import-test=${runId}`,
         '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
         '--pids-limit', '64', '--memory', '256m', '--cpus', '1', '--entrypoint', 'node', image,
-        '--input-type=module', '-e', probe,
+        '--input-type=module', '-e', probe, index === 0 ? 'control' : 'supervisor',
       ])) as Record<string, unknown>;
       assert.equal(observed.node, 'v24.22.1'); assert.equal(observed.uid, 1000);
       assert.equal(observed.imports, true); assert.equal(observed.rootOwned, true); assert.equal(observed.agentWritable, false);
       assert.equal(observed.entrypointsSyntaxChecked, true);
+      if (index === 0) assert(Number.isSafeInteger(observed.systemCertificateAuthorities) && (observed.systemCertificateAuthorities as number) > 0);
       assert(Number.isSafeInteger(observed.files) && (observed.files as number) > 0);
       results.push({ role: index === 0 ? 'control' : 'supervisor', imageId: image, ...observed });
     } finally {
