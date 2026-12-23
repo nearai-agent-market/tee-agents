@@ -1,0 +1,58 @@
+name: publish-images
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/persistent-platform]
+    paths:
+      - .github/workflows/publish-images.yml
+permissions:
+  contents: read
+  packages: write
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .node-version
+      - name: Verify source and prepare isolated image context
+        run: |
+          npm ci --ignore-scripts
+          bash scripts/install-check-tools.sh
+          npm run typecheck
+          # The checks workflow runs the full suites in its UID1000 checkout.
+          npm run build
+          python3 scripts/scan-publication.py
+          mkdir -p .tools/image-context/.tools/bin
+          git archive HEAD package.json package-lock.json src deploy .dockerignore | tar -x -C .tools/image-context
+          cp .tools/bin/restic .tools/image-context/.tools/bin/restic
+          find .tools/image-context/src -type d -exec chmod 0700 {} +
+          find .tools/image-context/src -type f -exec chmod 0600 {} +
+          chmod 0600 .tools/image-context/package*.json
+      - name: Build and verify trusted services
+        run: |
+          docker build --file .tools/image-context/deploy/control/Dockerfile --tag tee-control:build .tools/image-context
+          docker build --file .tools/image-context/deploy/services/Dockerfile --tag tee-supervisor:build .tools/image-context
+          node tests/services/image-import.integration.ts "$(docker image inspect --format '{{.Id}}' tee-control:build)" "$(docker image inspect --format '{{.Id}}' tee-supervisor:build)"
+          # Preserve the previously exercised runtime byte for byte.
+          docker pull ttl.sh/tee-agents-runtime-65cbf931545944508661f2474a3de984@sha256:989105aa1f5eeb33f8a76633df1fab0f09911dae23ebe22b9776113b83476372
+      - name: Publish immutable source tags
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          prefix="ghcr.io/${GITHUB_REPOSITORY,,}"
+          for service in control supervisor; do
+            docker tag "tee-$service:build" "$prefix-$service:$GITHUB_SHA"
+            docker push "$prefix-$service:$GITHUB_SHA"
+          done
+          docker tag ttl.sh/tee-agents-runtime-65cbf931545944508661f2474a3de984@sha256:989105aa1f5eeb33f8a76633df1fab0f09911dae23ebe22b9776113b83476372 "$prefix-runtime:$GITHUB_SHA"
+          docker push "$prefix-runtime:$GITHUB_SHA"
+          for service in control supervisor runtime; do
+            docker buildx imagetools inspect "$prefix-$service:$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          done
