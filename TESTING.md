@@ -23,6 +23,26 @@ python3 scripts/scan-publication.py
 | Market tests | Scoped MCP routing, artifact handles, mutation reconciliation | Real Market assignments or end-to-end live Market compatibility |
 | Benchmark evaluator tests | Rejects insufficient, overlapping, forged or local-only readiness evidence | A 50-session deployment |
 
+## Service image import regression
+
+Build the control and supervisor Dockerfiles from an isolated, allowlisted export
+of the intended commit. For the permission regression, set exported source and
+package files to `0600` and their directories to `0700` before building. The
+Dockerfiles normalize public application modes while preserving root ownership;
+never add private configuration or credentials to this build context.
+
+```sh
+node tests/services/image-import.integration.ts CONTROL_IMAGE_ID SUPERVISOR_IMAGE_ID
+```
+
+Supply exact local `sha256:` image IDs. This checks actual Node 24.22.1, UID1000,
+readable root-owned source and package files, and imports the sealed control/worker
+modules in containers with no network, no mounts, a read-only filesystem and all
+capabilities dropped. It never invokes a service entrypoint or reads credentials.
+Version/config inspection alone is insufficient: inaccessible source directories
+can pass those checks but prevent the service from loading. This is a local image
+check, not evidence of live TEE readiness.
+
 ## Actual OpenCode integration
 
 On Linux x86-64 with Docker and UID1000:
