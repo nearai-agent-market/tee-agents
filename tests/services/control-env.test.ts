@@ -9,12 +9,14 @@ import { prepareControlDirectories, type ControlConfiguration } from '../../src/
 import { readControlConfiguration } from '../../src/services/control-config.ts';
 import { controlEnvironment, controlInstance, sealedControl, sealedControlS3 } from './control-env-fixture.ts';
 import type { ControlBootstrapReceipt } from '../../src/services/control-health.ts';
+import { PlatformError } from '../../src/core/errors.ts';
+import type { ControlStartupFailure } from '../../src/services/control-startup-state.ts';
 
 /** Real private filesystem and flock; dstack, storage readiness and services are synthetic. */
 async function fixture(t: { after(fn: () => Promise<void>): void }) {
   const root = await mkdtemp(join(tmpdir(), 'sealed-control-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const calls = { prepared: 0, info: 0, identity: 0, started: [] as string[], receipts: [] as ControlBootstrapReceipt[], closed: 0 };
+  const calls = { prepared: 0, info: 0, identity: 0, started: [] as string[], receipts: [] as ControlBootstrapReceipt[], closed: 0, diagnostics: [] as ControlStartupFailure[] };
   let published: ControlConfiguration | undefined;
   const trusted: SealedControlDependencies = {
     root,
@@ -27,13 +29,19 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
       await writeFile(certificatePath, 'synthetic certificate', { mode: 0o600 }); await writeFile(keyPath, 'synthetic private key', { mode: 0o600 });
       return { identity: { cert: 'synthetic certificate', key: 'synthetic private key' }, certificatePath, keyPath, ca: 'synthetic root CA', hostname: options.hostname, instanceId: controlInstance, spkiSha256: '11'.repeat(32) };
     },
-    async start(path, receipt) {
+    async start(path, receipt, progress) {
       assert(receipt); assert(Object.isFrozen(receipt)); calls.receipts.push(receipt);
       calls.started.push(path); published = await readControlConfiguration(path);
       const files = await readdir(dirname(path)); assert.equal(files.length, (published.backup.kind === 's3' ? 12 : 11) + (published.operatorTokenPath ? 1 : 0) + (published.inference.githubProvenanceTokenPath ? 1 : 0));
       for (const file of files) { const metadata = await stat(join(dirname(path), file)); assert(metadata.isFile()); assert.equal(metadata.mode & 0o777, 0o600); }
       assert.equal((await readdir(join(root, 'private'))).some(name => name.startsWith('.preparing-')), false);
+      await progress?.beforeAdmission();
       return { server: createServer(), shutdownTimeoutMs: 1000, async close() { calls.closed++; } };
+    },
+    diagnostic(options) {
+      calls.diagnostics.push(options.failure); const server = createServer(), listen = server.listen.bind(server);
+      server.listen = ((_port: number, _host: string, callback: () => void) => { assert.equal(_port, 8443); return listen(0, '127.0.0.1', callback); }) as typeof server.listen;
+      return { server, shutdownTimeoutMs: 1000, async close() { calls.closed++; await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())); } };
     },
   };
   return { root, calls, trusted, config: () => published! };
@@ -54,6 +62,76 @@ test('materializes a complete immutable private generation before service start 
   assert.equal(JSON.parse(receipt).environmentDigest, control.environmentDigest);
   assert.deepEqual(f.calls.receipts, [{ bootstrapId: control.bootstrapId, environmentDigest: control.environmentDigest, instanceId: control.instanceId }]);
   assert.equal((await stat(dirname(f.calls.started[0]!))).mode & 0o777, 0o700);
+});
+
+test('a post-identity pre-admission failure serves only a sticky finite diagnostic and never retries startup', async t => {
+  const f = await fixture(t), input = sealedControlS3(), secret = 'synthetic-private-upstream-response'; let attempts = 0;
+  f.trusted.start = async (_path, _receipt, progress) => { attempts++; progress!.advance('market_discovery'); progress!.resourcesAcquired(); progress!.cleanupConfirmed(); throw new PlatformError('MARKET_UNAVAILABLE', secret); };
+  const first = await startSealedControl(controlEnvironment(input), f.trusted);
+  assert.equal(first.mode, 'diagnostic'); assert.equal(attempts, 1); assert.equal(f.calls.diagnostics.length, 1);
+  const bytes = await readFile(join(f.root, 'startup-failure.json'), 'utf8'), record = JSON.parse(bytes);
+  assert.equal(record.stage, 'market_discovery'); assert.equal(record.code, 'MARKET_UNAVAILABLE'); assert.equal(record.diagnosticEligible, true); assert.equal(record.environmentDigest, first.environmentDigest);
+  assert.equal((await stat(join(f.root, 'startup-failure.json'))).mode & 0o777, 0o600);
+  for (const value of [secret, ...Object.values(input.credentials).filter(v => typeof v === 'string')]) assert(!bytes.includes(value));
+  await assert.rejects(startSealedControl(controlEnvironment(input), f.trusted), { code: 'CONTROL_OWNER_ACTIVE' });
+  await first.close();
+  const restarted = await startSealedControl(controlEnvironment(input), f.trusted); t.after(() => restarted.close());
+  assert.equal(restarted.mode, 'diagnostic'); assert.equal(attempts, 1); assert.equal(f.calls.diagnostics.length, 2);
+  assert.equal(await readFile(join(f.root, 'startup-failure.json'), 'utf8'), bytes);
+  assert.equal(f.calls.identity, 2);
+});
+
+test('uncertain cleanup retains original failure and lock, and persists an ineligible finite record', async t => {
+  const f = await fixture(t), original = new PlatformError('MARKET_UNAVAILABLE', 'synthetic-original-private-error');
+  f.trusted.start = async (_path, _receipt, progress) => { progress!.advance('market_discovery'); progress!.resourcesAcquired(); throw original; };
+  await assert.rejects(startSealedControl(controlEnvironment(), f.trusted), error => error === original);
+  assert.equal(f.calls.diagnostics.length, 0);
+  assert.equal(JSON.parse(await readFile(join(f.root, 'startup-failure.json'), 'utf8')).diagnosticEligible, false);
+  await assert.rejects(startSealedControl(controlEnvironment(), f.trusted), { code: 'CONTROL_OWNER_ACTIVE' });
+});
+
+test('durable prior admission prevents diagnostic fallback on a later startup failure', async t => {
+  const f = await fixture(t), first = await startSealedControl(controlEnvironment(), f.trusted); await first.close();
+  const marker = JSON.parse(await readFile(join(f.root, 'startup-admitted.json'), 'utf8')); assert.equal(marker.environmentDigest, first.environmentDigest);
+  const original = new Error('synthetic-private-startup-error');
+  f.trusted.start = async (_path, _receipt, progress) => { progress!.advance('market_discovery'); progress!.cleanupConfirmed(); throw original; };
+  await assert.rejects(startSealedControl(controlEnvironment(), f.trusted), error => error === original);
+  assert.equal(f.calls.diagnostics.length, 0); assert.equal(JSON.parse(await readFile(join(f.root, 'startup-failure.json'), 'utf8')).diagnosticEligible, false);
+});
+
+test('malformed or foreign sticky failure and legacy state prevent startup or diagnostic admission', async t => {
+  for (const variant of ['partial', 'foreign', 'legacy'] as const) {
+    const f = await fixture(t); let starts = 0;
+    if (variant === 'legacy') { await mkdir(join(f.root, 'state'), { mode: 0o700 }); await writeFile(join(f.root, 'state/control.db'), 'synthetic-legacy-state', { mode: 0o600 }); }
+    else await writeFile(join(f.root, 'startup-failure.json'), variant === 'partial' ? '{' : JSON.stringify({ schema: 'foreign' }), { mode: 0o600 });
+    f.trusted.start = async () => { starts++; throw new Error('synthetic-failure'); };
+    await assert.rejects(startSealedControl(controlEnvironment(), f.trusted));
+    assert.equal(starts, variant === 'legacy' ? 1 : 0); assert.equal(f.calls.diagnostics.length, 0);
+  }
+});
+
+test('a durable admission marker defeats even an otherwise eligible exact failure record', async t => {
+  const f = await fixture(t); let starts = 0;
+  f.trusted.start = async () => { starts++; throw new PlatformError('MARKET_UNAVAILABLE', 'synthetic-only'); };
+  const first = await startSealedControl(controlEnvironment(), f.trusted); await first.close();
+  await writeFile(join(f.root, 'startup-admitted.json'), JSON.stringify({ schema: 'tee-agents/control-startup-admitted@1', bootstrapId: first.bootstrapId, environmentDigest: first.environmentDigest, instanceId: first.instanceId }), { mode: 0o600 });
+  await assert.rejects(startSealedControl(controlEnvironment(), f.trusted), { code: 'CONTROL_STARTUP_RECORD' });
+  assert.equal(starts, 1); assert.equal(f.calls.diagnostics.length, 1);
+});
+
+test('failed diagnostic construction preserves the original error and lifetime fence', async t => {
+  const f = await fixture(t), original = new PlatformError('MARKET_COMPATIBILITY', 'synthetic-original-private-error');
+  f.trusted.start = async () => { throw original; };
+  f.trusted.diagnostic = () => { throw new Error('synthetic-other-private-error'); };
+  await assert.rejects(startSealedControl(controlEnvironment(), f.trusted), error => error === original);
+  const bytes = await readFile(join(f.root, 'startup-failure.json'), 'utf8'); assert(!bytes.includes('private-error')); assert.equal(JSON.parse(bytes).code, 'MARKET_COMPATIBILITY');
+  await assert.rejects(startSealedControl(controlEnvironment(), f.trusted), { code: 'CONTROL_OWNER_ACTIVE' });
+});
+
+test('interrupted failure publication cannot silently retry the original startup', async t => {
+  const f = await fixture(t); await writeFile(join(f.root, '.startup-synthetic.tmp'), '{', { mode: 0o600 });
+  await assert.rejects(startSealedControl(controlEnvironment(), f.trusted), { code: 'CONTROL_STARTUP_RECORD' });
+  assert.equal(f.calls.identity, 0); assert.equal(f.calls.started.length, 0); assert.equal(f.calls.diagnostics.length, 0);
 });
 
 test('optional operator credential is published privately and excluded from config and bootstrap receipts', async t => {

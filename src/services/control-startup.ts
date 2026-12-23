@@ -32,6 +32,7 @@ import { validateWorkerTemplate } from './worker-config.ts';
 import { admitGatewayCapability, assertGatewayLeaseActive } from './gateway-authorization.ts';
 import { validateControlBootstrapReceipt, type ControlBootstrapReceipt } from './control-health.ts';
 import { createControlWorkerDiscovery } from './control-discovery.ts';
+import { ControlStartupProgress, settleControlStartupCleanup } from './control-startup-state.ts';
 
 const onError = (error: unknown) => { process.stderr.write(`Control service: ${publicError(error).code}\n`); };
 async function secret(path: string): Promise<string> {
@@ -46,10 +47,12 @@ function capability(request: IncomingMessage): string {
 }
 
 /** Real adapters only. Calling this function admits live cloud work after startup; tests never call it. */
-export async function startControl(configPath: string, receipt?: ControlBootstrapReceipt) {
+export async function startControl(configPath: string, receipt?: ControlBootstrapReceipt, progress = new ControlStartupProgress()) {
+  progress.advance('service_configuration');
   const bootstrapReceipt = receipt === undefined ? undefined : validateControlBootstrapReceipt(receipt);
   process.umask(0o077);
   const config = await readControlConfiguration(configPath);
+  progress.advance('service_files');
   const [certificate, key, ca, tenantFile, releaseFile, phalaTemplate, workerTemplateFile, inferencePolicyFile, assignmentFile, phalaKey, nearKey, marketToken, githubProvenanceToken] = await Promise.all([
     readPrivateFile(config.certificatePath, 128 * 1024), readPrivateFile(config.privateKeyPath, 64 * 1024), readPrivateFile(config.readiness.caPath, 128 * 1024),
     readPrivateJson(config.tenantCredentialsPath), readPrivateJson(config.releasePath), readPrivateJson(config.phala.templatePath), readPrivateJson(config.bootstrap.templatePath),
@@ -61,6 +64,7 @@ export async function startControl(configPath: string, receipt?: ControlBootstra
     }),
   ]);
   const backupEnvironment = config.backup.kind === 's3' ? await readPrivateJson(config.backup.credentialsPath) as unknown as S3BackupEnvironment : undefined;
+  progress.advance('service_policy');
   const backupRepository = config.backup.kind === 's3'
     ? new S3BackupRepository({ ...config.backup, environment: backupEnvironment! })
     : new DirectoryBackupRepository(config.backup.root);
@@ -83,9 +87,11 @@ export async function startControl(configPath: string, receipt?: ControlBootstra
   }
   invariant(phalaTemplate.approvedComposeHash === release.composeHash && phalaTemplate.approvedOsImageHash === release.osImageHash, 'UNAPPROVED_RELEASE', 'Provisioning template and approved release differ.');
   invariant(Array.isArray(phalaTemplate.environmentKeys) && JSON.stringify([...phalaTemplate.environmentKeys].sort()) === JSON.stringify(['TEE_BOOTSTRAP_ID', 'TEE_WORKER_BOOTSTRAP']), 'BOOTSTRAP_CONFIG', 'Initial measured compose must allow exactly the two supervisor bootstrap fields.');
+  progress.advance('service_storage');
   await prepareControlDirectories(config);
   const lifetime = new AbortController();
-  const store = new ControlStore({ path: join(config.paths.state, 'control.db'), authorityDirectory: config.paths.authority, mode: 'phala', maxWorkers: config.pool.maxLive });
+  progress.resourcesAcquired();
+  const store = progress.construct(() => new ControlStore({ path: join(config.paths.state, 'control.db'), authorityDirectory: config.paths.authority, mode: 'phala', maxWorkers: config.pool.maxLive }));
   let records: GatewayRecords | undefined;
   let service: ReturnType<typeof createControlBootstrap> | undefined;
   let pool: WarmPoolController | undefined;
@@ -97,9 +103,10 @@ export async function startControl(configPath: string, receipt?: ControlBootstra
     if (scope.assignmentId !== undefined) invariant(store.assignmentFor(scope) === scope.assignmentId, 'MARKET_SCOPE', 'Assignment does not match the thread.');
   };
   try {
-    records = new GatewayRecords({ path: join(config.paths.gateway, 'gateway.db'), maxRecordBytes: config.limits.gatewayRecordBytes, maxThreadBytes: config.limits.gatewayThreadBytes, assertScope,
+    progress.advance('service_gateways');
+    records = progress.construct(() => new GatewayRecords({ path: join(config.paths.gateway, 'gateway.db'), maxRecordBytes: config.limits.gatewayRecordBytes, maxThreadBytes: config.limits.gatewayThreadBytes, assertScope,
       assertDeleted: scope => { store.assertDeletionSafe(scope); invariant(store.authority.contains(scope) && store.getThread(scope).status === 'deleting' && store.workersForThread(scope).every(worker => store.workerStatus(worker) === 'destroyed'), 'WORKER_DELETE_PENDING', 'Destroy every assigned worker before removing gateway records.'); },
-    });
+    }));
     const durable = records;
     const assignments = new AssignmentPolicy(assignmentFile.assignments, scope => store.getThread(scope).packageDigest, Date.now, {
       deploymentFor: scope => store.getThread(scope), bindingFor: scope => store.assignmentBinding(scope),
@@ -109,12 +116,12 @@ export async function startControl(configPath: string, receipt?: ControlBootstra
     }
     const admitted = (request: IncomingMessage, purpose: 'inference' | 'market') => admitGatewayCapability({ store, signal: lifetime.signal, token: capability(request), purpose, authorizeAssignment: scope => { assignments.allowedTools(scope); } });
     const inferenceContext = new AsyncLocalStorage<Lease>();
-    inference = createNearInferenceService({ apiKey: nearKey, policy: inferencePolicy, ...(githubProvenanceToken === undefined ? {} : { githubProvenanceToken }), authorize: async request => admitted(request, 'inference').guard,
+    inference = progress.construct(() => createNearInferenceService({ apiKey: nearKey, policy: inferencePolicy, ...(githubProvenanceToken === undefined ? {} : { githubProvenanceToken }), authorize: async request => admitted(request, 'inference').guard,
       recordEvidence: async evidence => {
         const lease = inferenceContext.getStore(); invariant(lease, 'GATEWAY_SCOPE', 'Inference evidence requires its admitted thread.');
         active(lease); await durable.recordEvidence({ tenantId: lease.tenantId, threadId: lease.threadId }, evidence);
       },
-    });
+    }));
     const inferenceService = inference;
     const inferenceHandler: RequestListener = (request, response) => {
       const context = admitted(request, 'inference');
@@ -136,7 +143,9 @@ export async function startControl(configPath: string, receipt?: ControlBootstra
       log: event => { process.stdout.write(`Market operation: ${event.outcome}\n`); },
     });
     // Authenticated read-only tool discovery must complete before serving MCP requests.
+    progress.advance('market_discovery');
     await market.gateway.initialize(lifetime.signal);
+    progress.advance('worker_adapters');
     const cloud = { apiKey: phalaKey, workspace: config.phala.workspace, timeoutMs: config.phala.apiTimeoutMs };
     const provisionJournal = new FileProvisionJournal(config.paths.provisionJournal);
     const provider = new PhalaWorkerProvider({ api: createPhalaApi(cloud), journal: provisionJournal, template: phalaTemplate as unknown as PhalaTemplate, timeoutMs: config.phala.provisionTimeoutMs });
@@ -163,22 +172,27 @@ export async function startControl(configPath: string, receipt?: ControlBootstra
         } finally { destination.close(); }
       },
     });
-    pool = new WarmPoolController({ provider, inventory: store.pool, release, readiness, config: config.pool,
+    pool = progress.construct(() => new WarmPoolController({ provider, inventory: store.pool, release, readiness, config: config.pool,
       discover: createControlWorkerDiscovery({ composeHash: release.composeHash, api: bootstrapApi, bootstrap: workerBootstrap, discover: discovery, signal: lifetime.signal }),
-    });
+    }));
+    const initializedPool = pool;
     const backups = new ResticBackups({ repository: backupRepository, keys: new DstackBackupKeys({ socket: config.dstackEndpoint, rootEpoch: config.backup.rootEpoch, appEpoch: config.backup.appEpoch }), binary: config.backup.binary, timeoutMs: config.backup.timeoutMs, maxParallel: config.backup.maxParallel });
-    service = createControlBootstrap({ store, auth, content: new ThreadContentStore(config.paths.content, config.limits.contentBytes), registry: new PackageRegistry(config.paths.packages, release.imageDigest), files: new FileCheckpointStore(config.paths.checkpoints, { limits: config.limits.checkpoint }), backups, stagingDirectory: config.paths.transferStaging,
+    progress.advance('service_construction');
+    service = progress.construct(() => createControlBootstrap({ store, auth, content: new ThreadContentStore(config.paths.content, config.limits.contentBytes), registry: new PackageRegistry(config.paths.packages, release.imageDigest), files: new FileCheckpointStore(config.paths.checkpoints, { limits: config.limits.checkpoint }), backups, stagingDirectory: config.paths.transferStaging,
       ...(bootstrapReceipt === undefined ? {} : { bootstrapReceipt }),
       ...(operatorAuth === undefined ? {} : { operator: { auth: operatorAuth, journal: provisionJournal, template: phalaTemplate as unknown as PhalaTemplate,
         assignments: createOperatorAssignmentHandler({ auth: operatorAuth, store, policy: assignments }) } }),
-      provider, pool, refreshInventory: async () => { const result = await inventory.observe(lifetime.signal); invariant(result.complete, 'POOL_INVENTORY_UNKNOWN', 'Complete account inventory is required before provisioning.'); },
+      provider, pool: initializedPool, refreshInventory: async () => { const result = await inventory.observe(lifetime.signal); invariant(result.complete, 'POOL_INVENTORY_UNKNOWN', 'Complete account inventory is required before provisioning.'); },
       release, readiness, identity: { cert: certificate, key }, certificatePath: config.certificatePath, dstackEndpoint: config.dstackEndpoint, modelProfiles: new Set(Object.keys(profiles)), inference: inferenceHandler, market: market.handler,
       removeGatewayState: scope => durable.removeThread(scope), onError, schedulerIntervalMs: config.schedulerIntervalMs, idleTimeoutMs: config.idleTimeoutMs, requestTimeoutMs: config.requestTimeoutMs,
-    });
+    }));
     const running = service;
+    progress.advance('listener');
+    await progress.beforeAdmission();
     await new Promise<void>((resolve, reject) => {
-      running.server.once('error', reject); running.server.listen(config.port, '0.0.0.0', () => { running.server.removeListener('error', reject); resolve(); });
+      running.server.once('error', reject); running.server.listen(config.port, '0.0.0.0', () => { progress.admissionStarted(); running.server.removeListener('error', reject); resolve(); });
     });
+    progress.advance('serving');
     running.startScheduler();
     let closing: Promise<void> | undefined;
     return { server: running.server, shutdownTimeoutMs: config.shutdownTimeoutMs,
@@ -191,8 +205,18 @@ export async function startControl(configPath: string, receipt?: ControlBootstra
       },
     };
   } catch (error) {
-    lifetime.abort(); inference?.gateway.close();
-    await Promise.allSettled([service?.close(), pool?.close(), inference?.gateway.whenRequestsSettled()]);
-    records?.close(); store.close(); throw error;
+    // Preserve the original failure. A rejected or unfinished cleanup must never
+    // qualify this process for a replacement diagnostic listener.
+    lifetime.abort(); let settled = true;
+    try { inference?.gateway.close(); } catch { settled = false; }
+    const cleanup = await settleControlStartupCleanup([
+      () => service?.close(), () => pool?.close(), () => inference?.gateway.whenRequestsSettled(),
+    ], config.shutdownTimeoutMs);
+    if (cleanup === 'timeout') throw error;
+    settled &&= cleanup === 'complete';
+    try { records?.close(); } catch { settled = false; }
+    try { store.close(); } catch { settled = false; }
+    if (settled) progress.cleanupConfirmed();
+    throw error;
   }
 }
