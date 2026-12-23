@@ -2,7 +2,7 @@
 
 OpenCode agent hosting with durable threads, disposable workers, and adapters for Phala confidential VMs and NEAR AI confidential inference.
 
-**Status: preproduction implementation.** Local execution and failure handling are tested. Live public-fixture checks exercised 11 sessions and fresh-worker restoration; this does not establish full production acceptance or the deferred 50-session capacity target. This repository does not yet provide a persistent deployed confidential hosting service. See the [live check results](docs/operations/live-service-preflight-2026-12-22.md) and [readiness requirements](docs/operations/production-readiness.md).
+**Status: preproduction implementation.** Local execution and failure handling are tested. Live public-fixture checks exercised 11 sessions and fresh-worker restoration; this does not establish full production acceptance or the deferred 50-session capacity target. A small [persistent Phala pilot](docs/operations/persistent-pilot-live-2026-12-23.md) is deployed and has passed a public-fixture recovery check; private customer workloads remain unapproved. See the [live check results](docs/operations/live-service-preflight-2026-12-22.md) and [readiness requirements](docs/operations/production-readiness.md).
 
 A thread keeps its conversation and files after its worker stops. While active, it owns one worker exclusively. Follow-up turns reuse that worker; suspension saves a consistent checkpoint and destroys it. Resumption creates a fresh worker from the saved checkpoint. Used workers never return to the warm pool.
 
