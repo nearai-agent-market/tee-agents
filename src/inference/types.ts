@@ -16,6 +16,8 @@ export interface ComposeManagerConfiguration {
   fileSha256: string;
   /** Exact, nonempty selected service set. An omitted/all-services action is not accepted. */
   services: string[];
+  /** Exact ordered authenticated actions after the latest deployment; omitted rejects restarts. */
+  postDeploymentActions?: { action: 'docker_restart'; container: string }[];
 }
 
 export interface DeploymentApproval {

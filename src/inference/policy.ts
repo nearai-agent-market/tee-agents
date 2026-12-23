@@ -14,8 +14,9 @@ function buildPolicy(value: unknown): asserts value is BuildPolicy {
 }
 
 function configuration(value: unknown): asserts value is ComposeManagerConfiguration {
-  requireInference(object(value) && Object.keys(value).length === 6
-    && Object.keys(value).every(key => ['version', 'repository', 'commit', 'file', 'fileSha256', 'services'].includes(key)), 'INFERENCE_POLICY');
+  const required = ['version', 'repository', 'commit', 'file', 'fileSha256', 'services'];
+  requireInference(object(value) && required.every(key => Object.hasOwn(value, key))
+    && Object.keys(value).every(key => required.includes(key) || key === 'postDeploymentActions'), 'INFERENCE_POLICY');
   requireInference(value.version === 1, 'INFERENCE_POLICY');
   requireInference(typeof value.repository === 'string' && value.repository.length <= 256 && /^[\w.-]+\/[\w.-]+$/.test(value.repository)
     && value.repository.split('/').every(part => part !== '.' && part !== '..'), 'INFERENCE_POLICY');
@@ -26,6 +27,24 @@ function configuration(value: unknown): asserts value is ComposeManagerConfigura
   requireInference(Array.isArray(value.services) && value.services.length > 0 && value.services.length <= 256
     && value.services.every(service => typeof service === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(service))
     && new Set(value.services).size === value.services.length, 'INFERENCE_POLICY');
+  if (Object.hasOwn(value, 'postDeploymentActions')) {
+    requireInference(Array.isArray(value.postDeploymentActions) && value.postDeploymentActions.length > 0 && value.postDeploymentActions.length <= 16
+      && value.postDeploymentActions.every(restartApproval), 'INFERENCE_POLICY');
+  }
+}
+
+function restartApproval(value: unknown): value is { action: 'docker_restart'; container: string } {
+  return object(value) && Object.keys(value).length === 2 && Object.keys(value).every(key => key === 'action' || key === 'container')
+    && value.action === 'docker_restart' && typeof value.container === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$/.test(value.container);
+}
+
+/** UTC syntax/calendar validation only; authenticated array order determines action order. */
+function utcActionTimestamp(value: unknown): boolean {
+  if (typeof value !== 'string' || value.length > 35) return false;
+  const parts = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d{1,9})?(?:Z|\+00:00)$/.exec(value);
+  if (!parts) return false;
+  const date = new Date(`${parts[1]}Z`);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 19) === parts[1];
 }
 
 function deployment(value: unknown): asserts value is DeploymentApproval {
@@ -101,10 +120,16 @@ function matchesConfiguration(approval: DeploymentApproval, measured: MeasuredDe
   // defines the ordering used by the vendor provenance helper too.
   const index = manager.actions.findLastIndex(action => object(action) && action.action === 'compose_up');
   if (index < 0) return false;
-  // A later down or unknown operation cannot establish that this scope remains
-  // deployed. Staging does not deploy; the SDK verifies the latest manager image.
-  if (manager.actions.slice(index + 1).some(action => !object(action)
-    || (action.action !== 'compose_stage' && action.action !== 'compose_manager_started'))) return false;
+  // Staging does not deploy; the SDK verifies the latest manager image. Other
+  // actions require exact, ordered approval and cannot be inferred from the log.
+  const approvedActions = expected.postDeploymentActions ?? [];
+  if (!Array.isArray(approvedActions) || approvedActions.length > 16 || !approvedActions.every(restartApproval)) return false;
+  const laterActions = manager.actions.slice(index + 1).filter(action => !object(action)
+    || (action.action !== 'compose_stage' && action.action !== 'compose_manager_started'));
+  if (laterActions.length !== approvedActions.length || laterActions.some((action, i) => !object(action)
+    || Object.keys(action).length !== 3 || !Object.keys(action).every(key => ['action', 'container', 'timestamp'].includes(key))
+    || action.action !== approvedActions[i]!.action || action.container !== approvedActions[i]!.container
+    || !utcActionTimestamp(action.timestamp))) return false;
   const action = manager.actions[index]!;
   const services = action.services;
   const expectedServices = [...expected.services].sort();

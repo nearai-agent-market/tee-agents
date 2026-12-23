@@ -172,6 +172,94 @@ test('an older approved action cannot hide a later configuration, down or unknow
   assert.equal(matchDeployment(p.modelDeployments, staged), p.modelDeployments[0]);
 });
 
+test('post-deployment restart approval is explicit, bounded, exact and copied without legacy defaults', () => {
+  const { p, configuration } = managerFixture();
+  const before = JSON.stringify(configuration), legacy = validatePolicy(p);
+  assert.equal(JSON.stringify(legacy.modelDeployments[0]!.provenance.configuration), before);
+  assert.equal(Object.hasOwn(legacy.modelDeployments[0]!.provenance.configuration!, 'postDeploymentActions'), false);
+  const invalid = [undefined, null, [], {}, Array.from({ length: 17 }, () => ({ action: 'docker_restart', container: 'ingress' })),
+    [{ action: 'docker_restart' }], [{ container: 'ingress' }], [{ action: 'compose_restart', container: 'ingress' }],
+    [{ action: 'docker_restart', container: 'ingress', timestamp: '2026-01-01T00:00:00Z' }],
+    ...['', '*', 'ingress*', '-flag', 'a/b', 'a b', 'a\n', 'é', 'x'.repeat(256)].map(container => [{ action: 'docker_restart', container }]),
+  ];
+  for (const actions of invalid) {
+    const changed = structuredClone(p); Object.assign(changed.modelDeployments[0]!.provenance.configuration!, { postDeploymentActions: actions });
+    assert.throws(() => validatePolicy(changed), { code: 'INFERENCE_POLICY' });
+  }
+  configuration.postDeploymentActions = Array.from({ length: 16 }, () => ({ action: 'docker_restart', container: 'a'.repeat(255) }));
+  const approved = validatePolicy(p);
+  configuration.postDeploymentActions[0]!.container = 'changed-after-validation';
+  assert.equal(approved.modelDeployments[0]!.provenance.configuration!.postDeploymentActions!.length, 16);
+  assert.equal(approved.modelDeployments[0]!.provenance.configuration!.postDeploymentActions![0]!.container, 'a'.repeat(255));
+});
+
+test('omitted approval rejects restart; exact ordered full tail allows only the approved containers', () => {
+  const { p, configuration, measured, approval } = managerFixture();
+  const first: ComposeManagerAction = { action: 'docker_restart', container: 'ingress', timestamp: '2026-01-01T00:00:01.123456789+00:00' };
+  const second: ComposeManagerAction = { action: 'docker_restart', container: 'proxy', timestamp: '2026-01-01T00:00:00Z' };
+  const withTail = (...tail: ComposeManagerAction[]) => ({ ...measured, composeManager: { ...measured.composeManager!, actions: [...measured.composeManager!.actions, ...tail] } });
+  assert.throws(() => matchDeployment(p.modelDeployments, withTail(first)), { code: 'INFERENCE_POLICY' });
+  configuration.postDeploymentActions = [{ action: 'docker_restart', container: 'ingress' }, { action: 'docker_restart', container: 'proxy' }];
+  validatePolicy(p);
+  assert.equal(matchDeployment(p.modelDeployments, withTail(first, second)), approval);
+  // Signed array order is authoritative; timestamps never reorder approvals.
+  assert.equal(matchDeployment(p.modelDeployments, withTail(
+    { action: 'compose_stage', timestamp: first.timestamp, file: 'later.yaml' }, first,
+    { action: 'compose_manager_started', timestamp: first.timestamp, image: 'example.invalid/manager@sha256:' + '4'.repeat(64) }, second,
+    { action: 'compose_stage', timestamp: first.timestamp, file: 'next.yaml' },
+  )), approval);
+  for (const tail of [[], [first], [second, first], [first, second, first], [first, Object.assign(structuredClone(second), { container: 'other' })],
+    [first, Object.assign(structuredClone(second), { action: 'compose_down' })], [first, Object.assign(structuredClone(second), { action: 'unknown_mutation' })],
+  ]) assert.throws(() => matchDeployment(p.modelDeployments, withTail(...tail)), { code: 'INFERENCE_POLICY' });
+  configuration.postDeploymentActions = [{ action: 'docker_restart', container: 'ingress' }, { action: 'docker_restart', container: 'ingress' }];
+  assert.equal(matchDeployment(p.modelDeployments, withTail(first, first)), approval); // Two restarts need two explicit entries.
+});
+
+test('observed restart requires exactly three fields and a valid bounded UTC timestamp', () => {
+  const { p, configuration, measured, approval } = managerFixture();
+  configuration.postDeploymentActions = [{ action: 'docker_restart', container: 'ingress' }];
+  const check = (action: unknown) => matchDeployment(p.modelDeployments, { ...measured, composeManager: { ...measured.composeManager!, actions: [...measured.composeManager!.actions, action as ComposeManagerAction] } });
+  const restart = { action: 'docker_restart', container: 'ingress', timestamp: '2026-01-01T00:00:01Z' };
+  for (const timestamp of ['2026-01-01T00:00:01Z', '2026-01-01T00:00:01+00:00', '2026-01-01T00:00:01.123456789+00:00', '2024-02-29T23:59:59.1Z']) assert.equal(check({ ...restart, timestamp }), approval);
+  for (const timestamp of [undefined, null, [], 0, '', '2026-01-01', '2026-01-01T00:00:01', '2026-01-01T00:00:01-00:00', '2026-01-01T01:00:01+01:00',
+    '2026-01-01T00:00:01Z extra', '2026-02-29T00:00:01Z', '2026-04-31T00:00:01Z', '2026-01-01T24:00:01Z', '2026-01-01T00:60:01Z',
+    '2026-01-01T00:00:60Z', '2026-01-01T00:00:01.1234567890Z', 'x'.repeat(100000),
+  ]) assert.throws(() => check({ ...restart, timestamp }), { code: 'INFERENCE_POLICY' });
+  for (const action of [null, [], { action: 'docker_restart', container: 'ingress' }, { ...restart, container: ['ingress'] },
+    { ...restart, command: 'extra' }, { ...restart, file: 'other.yaml' }, { ...restart, action: 'docker_clean' },
+  ]) assert.throws(() => check(action), { code: 'INFERENCE_POLICY' });
+});
+
+test('approved restarts cannot hide a later global deployment or mismatching configuration', () => {
+  const { p, configuration, measured, up } = managerFixture();
+  configuration.postDeploymentActions = [{ action: 'docker_restart', container: 'ingress' }];
+  const restart: ComposeManagerAction = { action: 'docker_restart', container: 'ingress', timestamp: '2026-01-01T00:00:01Z' };
+  for (const change of [{ commit: '5'.repeat(40) }, { file: 'prod/other.yaml' }, { file_sha256: '6'.repeat(64) }, { services: ['proxy'] }]) {
+    const actions = [...measured.composeManager!.actions, restart, Object.assign(structuredClone(up), change, { timestamp: '2020-01-01T00:00:00Z' }), restart];
+    assert.throws(() => matchDeployment(p.modelDeployments, { ...measured, composeManager: { ...measured.composeManager!, actions } }), { code: 'INFERENCE_POLICY' });
+  }
+  const laterWithoutApprovedRestart = [...measured.composeManager!.actions, restart, { ...up }];
+  assert.throws(() => matchDeployment(p.modelDeployments, { ...measured, composeManager: { ...measured.composeManager!, actions: laterWithoutApprovedRestart } }), { code: 'INFERENCE_POLICY' });
+});
+
+test('explicit restart scope still reaches unchanged official pinned-file provenance checks', async t => {
+  const { p, configuration, measured } = managerFixture();
+  configuration.postDeploymentActions = [{ action: 'docker_restart', container: 'ingress' }];
+  const accepted = { ...measured, composeManager: { ...measured.composeManager!, actions: [...measured.composeManager!.actions,
+    { action: 'docker_restart', container: 'ingress', timestamp: '2026-01-01T00:00:01.123+00:00' }] } };
+  const requests: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request) => { requests.push(String(input)); return new Response('services: {}\n'); });
+  const options = nearClientOptions(p, 'synthetic-sdk-fixture-key');
+  await assert.rejects(async () => options.deploymentPolicy!({ model: p.model, deployment: accepted }), error => {
+    assert.equal(getSdkError(error)?.failure.code, 'provenance.compose_file_hash_mismatch'); return true;
+  });
+  assert.deepEqual(requests, [`https://api.github.com/repos/${configuration.repository}/contents/${configuration.file}?ref=${configuration.commit}`]);
+  requests.length = 0;
+  const wrong = structuredClone(accepted); wrong.composeManager.actions.at(-1)!.container = 'unapproved';
+  await assert.rejects(async () => options.deploymentPolicy!({ model: p.model, deployment: wrong }), { code: 'INFERENCE_POLICY' });
+  assert.equal(requests.length, 0);
+});
+
 test('rollover approvals with identical boot measurements select the matching dynamic scope', () => {
   const { p, measured, approval } = managerFixture();
   const older = structuredClone(approval); older.provenance.configuration!.commit = '7'.repeat(40);

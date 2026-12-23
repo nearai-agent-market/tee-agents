@@ -53,6 +53,25 @@ test('sealed values are removed even on failure, while the receipt binds their e
   }
 });
 
+test('explicit post-deployment restart approvals are copied and bound by the sealed environment receipt', () => {
+  const raw = sealedControl(), approval = raw.documents.inferencePolicy.modelDeployments[0]!;
+  approval.provenance = {
+    kind: 'compose-manager', imagePolicies: approval.provenance.imagePolicies,
+    composeManagerImagePolicy: { imageRepository: 'example.invalid/manager', repository: 'synthetic/manager', workflow: '.github/workflows/build.yml', commit: '3'.repeat(40) },
+    configuration: { version: 1, repository: 'synthetic/compose-files', commit: '1'.repeat(40), file: 'prod/serving.yaml',
+      fileSha256: '2'.repeat(64), services: ['proxy'], postDeploymentActions: [{ action: 'docker_restart', container: 'ingress' }] },
+  };
+  const before = controlEnvironment(raw), receipt = decodeControlEnvironment({ ...before });
+  const entries = [{ key: 'TEE_BOOTSTRAP_ID', value: before.TEE_BOOTSTRAP_ID }, { key: 'TEE_CONTROL_BOOTSTRAP', value: before.TEE_CONTROL_BOOTSTRAP }].sort((a, b) => a.key.localeCompare(b.key));
+  assert.equal(receipt.environmentDigest, createHash('sha256').update(JSON.stringify(entries)).digest('hex'));
+  approval.provenance.configuration!.postDeploymentActions![0]!.container = 'other-container';
+  assert.deepEqual(receipt.configuration.documents.inferencePolicy.modelDeployments[0]!.provenance.configuration!.postDeploymentActions,
+    [{ action: 'docker_restart', container: 'ingress' }]);
+  assert.notEqual(decodeControlEnvironment(controlEnvironment(raw)).environmentDigest, receipt.environmentDigest);
+  Object.assign(approval.provenance.configuration!.postDeploymentActions![0]!, { wildcard: true });
+  assert.throws(() => decodeControlEnvironment(controlEnvironment(raw)), { code: 'INFERENCE_POLICY' });
+});
+
 test('operator access is explicitly optional and has a fixed separate private credential path', () => {
   const raw = sealedControl(); raw.credentials.operatorToken = 'synthetic-operator-only-credential-'.repeat(2);
   const value = validateSealedControlConfiguration(raw);

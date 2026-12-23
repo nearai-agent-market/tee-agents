@@ -118,8 +118,21 @@ the cloud failure. No verification requirement was relaxed.
 A subsequent verification-only SDK call in that image exposed the nested
 `INFERENCE_POLICY` error: the configured deployment approval rejected the
 reported deployment. It made zero completion requests, and its container was
-confirmed removed. The mismatching field still requires a separate metadata
-comparison; this result does not authorize accepting new measurements.
+confirmed removed. A subsequent public metadata observation passed the official
+hardware, TLS and GPU checks: the gateway and both model base configurations
+still match their existing pins, but both models report a newer dynamic Compose
+commit, file digest and selected service set, followed by an `nginx` restart.
+Both differences reject the old policy. The newer proxy image's official build
+provenance also verified. These observations identify the current mismatch,
+not retrospective proof of the earlier cloud failure or production approval.
+
+A separate public-test policy now pins that exact new configuration/build and
+one explicit `nginx` restart. Optional ordered restart approvals preserve strict
+rejection when omitted; the change passes all 912 local tests with zero skips,
+type checking and build, plus independent focused review. The official SDK's
+verification-only call using that policy passed in 7.889 seconds with zero
+completion requests. This establishes current attestation/provenance compatibility
+for the public diagnostic, not an agent turn, private-data approval or live recovery.
 
 An independent local OpenCode/NEAR diagnostic received four HTTP 200 SSE
 responses, all rejected before receipt verification. A separate public format

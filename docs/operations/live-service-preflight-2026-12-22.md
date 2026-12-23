@@ -57,6 +57,28 @@ completion calls, and confirmed its container absent afterward. This establishes
 an exact deployment-approval rejection in that diagnostic; it does not identify
 which measured field differs or approve replacement policy values.
 
+A later public metadata observation completed in 5.489 seconds with zero
+credentials or completion requests. Official hardware, native TLS/SPKI and GPU
+verification passed. The gateway matched the existing approval; both model
+base configurations matched their respective pins. Their latest authenticated
+dynamic deployment instead referenced Compose commit `e7470ad52dec670c89df19ee4f1ec1b80682d6ab`,
+file digest `50855f42f61ec2dc1e2ee31d4164bcee80b0e8f0bb2651e237cd208a3ddfd734`
+and only `proxy-dsv41-abliterated`, followed by `docker_restart` of `nginx`.
+The changed configuration and the unapproved later action each reject the old
+policy independently. The new Compose bytes differ only in the proxy image
+from the previously reviewed file. The official image verifier authenticated
+that image to source commit `90369069c17ed643dabe7091c280746721551343` and passed
+a second check pinned to that commit. These are current configuration and build
+observations; they do not establish agent completion or full serving approval.
+
+A new public-test policy pins the changed configuration and build, and explicitly
+approves the one recorded `nginx` restart. The default still rejects restarts;
+no verifier was replaced or disabled. An official SDK verification-only call
+using unchanged production options passed in 7.889 seconds. It made zero
+completion requests and released no output. All 912 local tests, type checking
+and build pass for the optional approval implementation. Cloud execution and
+recovery remain unproven for this change.
+
 ### Earlier 00:38 UTC test
 
 Fresh control and worker images built from `7866f54` passed verified controller
