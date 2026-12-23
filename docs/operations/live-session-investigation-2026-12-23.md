@@ -337,5 +337,52 @@ inactive. The earlier eighteen retained stopped CVMs were unchanged.
 
 The runtime image measures 1.85 GB locally. It includes both the headless Chromium
 shell used by browser MCP and an unused full Chromium installation of about
-426 MiB. A smaller runtime is being checked locally before a separate immutable
-release and another bounded cloud attempt.
+426 MiB. Commit `71a6b8e` installs only the headless shell. The final image is 1.42 GB,
+about 24% smaller. Actual isolated browser MCP and coordinator suspend/restore
+checks pass against that exact image; conversation and files survive a fresh
+worker. The source/archive audit matches committed public files and excludes
+private state and credential environment values. This is local functional
+evidence; it does not establish faster cloud startup or live recovery.
+
+
+## Eleven admitted sessions and retained checkpoint failures
+
+Run `4de9b3e9` used the smaller runtime with the unchanged `b54e5d8` trusted
+service images. It started at 12:40:12 UTC; control bootstrap passed at 12:43:00.
+All twelve workers became ready at 12:52:13. Eleven distinct workers then leased
+threads, and two full read sweeps observed all eleven message requests inflight.
+These observations establish overlapping admitted turns, not completed useful
+work, warm-allocation latency or successful benchmark acceptance.
+
+The original work cutoff at 12:54:13 produced `FUNCTIONAL_DEADLINE`. The driver
+reported failure with cleanup pending. No successful completion, committed
+checkpoint or fresh-worker recovery was established. A verified cleanup pool
+observation at 12:57:13 recorded ten quarantined workers, one leased worker and
+one destroyed spare; all eleven assigned workers still needed checkpoints.
+Ten recorded checkpoint failures were `capture/BACKUP_CANCELLED`. Four gateway
+failures were retained: two `connect/ATTESTATION_UNAVAILABLE` and two
+`upstream/INFERENCE_SDK_API_HTTP_STATUS` with HTTP 502. These finite codes do not
+identify the exact backup phase or prove the cause of the attestation failures.
+
+Guarded retention completed at 13:07:39: control, eleven assigned workers and
+backup were confirmed stopped, with 260 GB retained. The unused spare was
+independently confirmed absent. Both exact cleanup timers and services are
+inactive. Earlier eighteen stopped resources were untouched, bringing the owned
+retained total to 31 stopped CVMs and 620 GB of potentially billable disks.
+No uncertain turn was replayed; retained disks are not proven recoverable.
+
+Local follow-up reproduces an attestation burst failure: the control service
+previously rejected challenges beyond four simultaneous quote operations. It now
+keeps four active quote slots and at most sixteen waiters, each bounded to five
+seconds. Eleven actual TLS clients pass with distinct synthetic verified evidence;
+queue overflow, disconnect and expiry still fail closed. The live errors did not
+retain their HTTP status, so this is not proof that the same limit caused them.
+
+Backup deadlines now preserve a fixed stage code for queueing, authority, key
+lookup, repository resolution and each trusted restic operation. External
+cancellation still reports `BACKUP_CANCELLED`; deadlines, slot ownership,
+checkpoint guards and preservation behavior are unchanged. Tests distinguish
+queue, key, initialization, upload and verification deadlines and reject late
+effects. All 1,015 tests pass without skips, along with type checking and build.
+These fixes are not yet deployed; backup cancellation and upstream HTTP 502 need
+focused live diagnosis before another eleven-session attempt.

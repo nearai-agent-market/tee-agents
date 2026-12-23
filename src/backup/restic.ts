@@ -4,6 +4,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { DstackClient } from '@phala/dstack-sdk';
 import type { ThreadScope, OperationGuard } from '../core/contracts.ts';
 import { invariant, PlatformError } from '../core/errors.ts';
+import { backupDeadlineCode, type BackupPhase } from './deadlines.ts';
 import { identifier } from '../core/validate.ts';
 
 export interface BackupKeys { password(scope: ThreadScope): Promise<string> }
@@ -128,20 +129,25 @@ export class ResticBackups {
       });
     }
   }
-  private async operation<T>(scope: ThreadScope, guard: OperationGuard, action: (command: (args: string[], allowed?: number[]) => Promise<RunResult>, operationGuard: OperationGuard) => Promise<T>): Promise<T> {
+  private async operation<T>(scope: ThreadScope, guard: OperationGuard, action: (command: (args: string[], allowed?: number[]) => Promise<RunResult>, operationGuard: OperationGuard, phase: (value: BackupPhase) => void) => Promise<T>): Promise<T> {
     // One absolute deadline includes admission, per-thread waiting, KMS, location
     // and every command. Timeout never starts a replacement or retries a command.
     const deadline = new AbortController(), timer = setTimeout(() => deadline.abort(), this.timeoutMs);
+    let phase: BackupPhase = 'queue';
     const signal = AbortSignal.any([guard.signal, deadline.signal]);
     const operationGuard = { signal, assertActive: async () => { if (signal.aborted) throw cancelled(); await guard.assertActive(); if (signal.aborted) throw cancelled(); } };
     const work = (async () => {
       const release = await this.admit(scope, signal);
       try {
+        phase = 'authority';
         await operationGuard.assertActive();
+        phase = 'key';
         const password = await this.keys.password(scope);
+        phase = 'authority';
         await operationGuard.assertActive();
         invariant(typeof password === 'string' && password.length >= 32 && !/[\n\r\0]/.test(password), 'BACKUP_KEY', 'A strong backup password is required.', 503);
-        const target = await this.repository.location(scope);
+        phase = 'repository'; const target = await this.repository.location(scope);
+        phase = 'authority';
         await operationGuard.assertActive();
         invariant(target.repository.length > 0 && !/[\n\r\0]/.test(target.repository) && !/:\/\/[^/]*@/.test(target.repository), 'BACKUP_REPOSITORY', 'Invalid backup repository.');
         const allowedEnvironment = ['AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'AWS_DEFAULT_REGION', 'RESTIC_REST_USERNAME', 'RESTIC_REST_PASSWORD', 'RESTIC_CACERT'];
@@ -150,15 +156,26 @@ export class ResticBackups {
         // Keep the restic and purge clients on the same explicit HTTPS endpoint.
         const backendOptions = target.repository.startsWith('s3:https://') ? ['-o', 's3.bucket-lookup=path', '-o', 's3.disable-dualstack=true'] : [];
         const command = async (args: string[], allowed = [0]) => {
+          phase = 'authority';
           await operationGuard.assertActive();
+          const verb = args[0];
+          invariant(typeof verb === 'string' && ['snapshots', 'init', 'backup', 'check', 'restore', 'forget', 'prune'].includes(verb), 'BACKUP_EXECUTOR', 'Unapproved backup command.');
+          phase = verb as BackupPhase;
           const result = await this.run(['--json', '--no-cache', ...backendOptions, ...args], environment, signal);
           invariant(allowed.includes(result.code), 'BACKUP_FAILED', `Backup command failed (${result.code}); content is preserved.`, 503);
+          phase = 'authority';
           await operationGuard.assertActive(); return result;
         };
-        return await action(command, operationGuard);
+        return await action(command, operationGuard, value => { phase = value; });
       } finally { release(); }
     })();
     try { return await untilAborted(work, signal); }
+    catch (error) {
+      if (deadline.signal.aborted && !guard.signal.aborted && error instanceof PlatformError && error.code === 'BACKUP_CANCELLED') {
+        throw new PlatformError(backupDeadlineCode[phase], 'Backup operation deadline elapsed; preserve worker state.', 503);
+      }
+      throw error;
+    }
     finally { clearTimeout(timer); }
   }
   async save(scope: ThreadScope, source: string, guard: OperationGuard): Promise<BackupReceipt> {
@@ -183,7 +200,7 @@ export class ResticBackups {
     await this.operation(scope, guard, async command => { await command(['restore', `${receipt.snapshotId}:${receipt.sourcePath}`, '--target', target, '--verify']); });
   }
   async removeThread(scope: ThreadScope, deletionGuard: OperationGuard): Promise<void> {
-    await this.operation(scope, deletionGuard, async (command, operationGuard) => {
+    await this.operation(scope, deletionGuard, async (command, operationGuard, phase) => {
       const result = await command(['snapshots'], [0, 10]);
       if (result.code !== 10) {
         const snapshots = JSON.parse(result.output) as { id: string }[];
@@ -193,8 +210,10 @@ export class ResticBackups {
         const remaining = JSON.parse((await command(['snapshots'])).output) as unknown[];
         invariant(Array.isArray(remaining) && remaining.length === 0, 'BACKUP_DELETE_PENDING', 'Backup snapshots still exist.', 503);
       }
-      await operationGuard.assertActive();
+      phase('authority'); await operationGuard.assertActive();
+      phase('purge');
       await this.repository.purgeAndConfirm(scope, operationGuard);
+      phase('authority');
       await operationGuard.assertActive();
     });
   }

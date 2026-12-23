@@ -33,7 +33,10 @@ export function createControlService(options: ControlServiceOptions, attester?: 
   const api = createControlHandler({ ...options.api, locks });
   const authority = new WorkerAuthorityService({ store: options.api.store, content: options.api.content, locks,
     authenticateWorker: createWorkerPeerAuthenticator(options.api.store.pool), verifyBackup: options.verifyBackup });
-  const evidence = createEvidenceHandler({ certificatePath: options.certificatePath, dstackEndpoint: options.dstackEndpoint }, attester);
+  // Session bursts may all request fresh evidence. Keep quote generation bounded
+  // while briefly queueing challenges instead of rejecting an eleven-worker burst.
+  const evidence = createEvidenceHandler({ certificatePath: options.certificatePath, dstackEndpoint: options.dstackEndpoint,
+    maxConcurrent: 4, maxQueued: 16, queueTimeoutMs: 5000 }, attester);
   const handler: RequestListener = (request, response) => {
     void (async () => {
       if (await evidence(request, response)) return;

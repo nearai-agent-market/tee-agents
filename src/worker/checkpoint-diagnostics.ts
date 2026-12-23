@@ -1,10 +1,12 @@
 import { invariant } from '../core/errors.ts';
+import { backupDeadlineCode } from '../backup/deadlines.ts';
 import { checkpointTransferDiagnostic, validateCheckpointTransferDiagnostic, type CheckpointTransferDiagnostic } from '../storage/transfer-diagnostics.ts';
 
 export const checkpointFailureStages = ['begin', 'quiesce', 'capture', 'backup', 'commit', 'restart', 'suspend'] as const;
 export type CheckpointFailureStage = typeof checkpointFailureStages[number];
 // Literal vocabulary only: never persist an exception message, arbitrary code or payload.
 const codes = new Set([
+  ...Object.values(backupDeadlineCode),
   'UNKNOWN', 'OPERATION_TIMEOUT', 'OPERATION_CANCELLED', 'STALE_LEASE', 'THREAD_DELETED', 'WORKER_QUARANTINED',
   'THREAD_BUSY', 'NOT_QUIESCED', 'SAVE_REQUIRED', 'OUTPUT_REQUIRED', 'NO_ACTIVE_TURN',
   'RUNTIME_API_ERROR', 'RUNTIME_RESPONSE', 'RUNTIME_RESPONSE_LIMIT', 'RUNTIME_NOT_READY', 'RUNTIME_VERSION',

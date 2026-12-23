@@ -206,3 +206,79 @@ test('worker evidence handler accepts only a nonce and binds the configured cert
     assert.equal(reports[0]!.toString('hex'), '12'.repeat(32) + createHash('sha256').update(spki).digest('hex'));
   } finally { await stop(server); }
 });
+
+function signalGate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+test('eleven simultaneous TLS clients obtain distinct verified evidence with four quote slots', async () => {
+  let active = 0, peak = 0, received = 0;
+  const allReceived = signalGate(), firstFour = signalGate(), release = signalGate();
+  const reports: string[] = [];
+  const handler = createEvidenceHandler({ certificatePath: join(temporary, 'first.pem'), maxConcurrent: 4, maxQueued: 16, queueTimeoutMs: 5000 }, {
+    async attest(data) {
+      active++; peak = Math.max(peak, active); reports.push(data.toString('hex'));
+      if (reports.length === 4) firstFour.resolve();
+      try { await release.promise; return { attestation: Buffer.from(JSON.stringify(verdict(data))) }; }
+      finally { active--; }
+    },
+  });
+  const target = https.createServer({ cert, key }, (request, response) => {
+    void handler(request, response);
+    if (++received === 11) allReceived.resolve();
+  });
+  const verifier = http.createServer(async (request, response) => {
+    let body = ''; for await (const chunk of request) body += String(chunk);
+    response.writeHead(200, { 'content-type': 'application/json' }).end(Buffer.from(JSON.parse(body).attestation, 'hex'));
+  });
+  const origin = await listen(target), verifierOrigin = await listen(verifier);
+  try {
+    const pending = Promise.allSettled(Array.from({ length: 11 }, () => connectVerifiedDestination({ origin, verifierOrigin, policy, ca: cert })));
+    await Promise.all([allReceived.promise, firstFour.promise]); release.resolve();
+    const results = await pending;
+    for (const result of results) if (result.status === 'fulfilled') result.value.close();
+    assert.equal(results.every(result => result.status === 'fulfilled' && result.value.identity.instanceId === policy.expectedInstanceId), true);
+    assert.equal(peak, 4); assert.equal(active, 0); assert.equal(reports.length, 11); assert.equal(new Set(reports).size, 11);
+  } finally { release.resolve(); await Promise.all([stop(target), stop(verifier)]); }
+});
+
+test('attestation queue is bounded and disconnect removes a waiter without generating its quote', async () => {
+  const entered = signalGate(), release = signalGate(), queued = signalGate(), disconnected = signalGate();
+  let calls = 0;
+  const handler = createEvidenceHandler({ certificatePath: join(temporary, 'first.pem'), maxConcurrent: 1, maxQueued: 1 }, {
+    async attest() { calls++; if (calls === 1) { entered.resolve(); await release.promise; } return { attestation: Buffer.from('abcd', 'hex') }; },
+  });
+  const server = http.createServer((request, response) => {
+    if (request.url?.includes('22'.repeat(32))) response.once('close', disconnected.resolve);
+    void handler(request, response);
+    if (request.url?.includes('22'.repeat(32))) queued.resolve();
+  });
+  const origin = await listen(server), url = (nonce: string) => origin + '/v1/attestation?nonce=' + nonce.repeat(32);
+  const controller = new AbortController();
+  try {
+    const first = fetch(url('11')); await entered.promise;
+    const cancelled = assert.rejects(fetch(url('22'), { signal: controller.signal })); await queued.promise;
+    assert.equal((await fetch(url('33'))).status, 429);
+    controller.abort(); await cancelled; await disconnected.promise;
+    const next = fetch(url('44')); release.resolve();
+    assert.equal((await first).status, 200); assert.equal((await next).status, 200); assert.equal(calls, 2);
+  } finally { release.resolve(); controller.abort(); await stop(server); }
+});
+
+test('expired attestation waiters never invoke the attester or release an occupied slot', async () => {
+  const entered = signalGate(), release = signalGate(); let calls = 0;
+  const handler = createEvidenceHandler({ certificatePath: join(temporary, 'first.pem'), maxConcurrent: 1, maxQueued: 1, queueTimeoutMs: 30 }, {
+    async attest() { calls++; if (calls === 1) { entered.resolve(); await release.promise; } return { attestation: Buffer.from('abcd', 'hex') }; },
+  });
+  const server = http.createServer((request, response) => { void handler(request, response); });
+  const origin = await listen(server), url = origin + '/v1/attestation?nonce=';
+  try {
+    const first = fetch(url + '11'.repeat(32)); await entered.promise;
+    assert.equal((await fetch(url + '22'.repeat(32))).status, 503); assert.equal(calls, 1);
+    assert.equal((await fetch(url + '33'.repeat(32))).status, 503); assert.equal(calls, 1);
+    release.resolve(); assert.equal((await first).status, 200);
+    assert.equal((await fetch(url + '44'.repeat(32))).status, 200); assert.equal(calls, 2);
+  } finally { release.resolve(); await stop(server); }
+});

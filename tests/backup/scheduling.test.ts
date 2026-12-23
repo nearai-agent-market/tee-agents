@@ -78,8 +78,8 @@ test('fixed 100-waiter bound includes same-thread work and cancelled entries fre
 test('queue time counts toward the absolute operation deadline and expired work never starts', async () => {
   const entered = deferred(), release = deferred(); let calls = 0, runningSignal: AbortSignal | undefined;
   const f = fixture({ timeoutMs: 40, runner: async (_args, _environment, signal) => { calls++; runningSignal = signal; entered.resolve(); await release.promise; return { code: 10, output: '' }; } });
-  const first = assert.rejects(f.backups.removeThread(scope('first'), guard()), { code: 'BACKUP_CANCELLED' }); await entered.promise;
-  await assert.rejects(f.backups.removeThread(scope('expired'), guard()), { code: 'BACKUP_CANCELLED' }); await first;
+  const first = assert.rejects(f.backups.removeThread(scope('first'), guard()), { code: 'BACKUP_SNAPSHOTS_TIMEOUT' }); await entered.promise;
+  await assert.rejects(f.backups.removeThread(scope('expired'), guard()), { code: 'BACKUP_QUEUE_TIMEOUT' }); await first;
   assert.equal(runningSignal?.aborted, true); assert.equal(calls, 1); assert.deepEqual(f.keys, ['first']);
   release.resolve(); await flush(); assert.equal(calls, 1); assert.deepEqual(f.purged, []);
 });
@@ -101,7 +101,7 @@ for (const maxParallel of [1, 2]) test(`cancelled noncooperative executor retain
 test('deadline covers stalled KMS setup, retains admission, and prevents late repository/effect access', async () => {
   const entered = deferred(), release = deferred<string>(); let calls = 0;
   const f = fixture({ timeoutMs: 40, password: async value => { if (value.threadId === 'stalled') { entered.resolve(); return release.promise; } return 'synthetic-only-password-material-32-characters'; }, runner: async () => { calls++; return { code: 10, output: '' }; } });
-  const first = assert.rejects(f.backups.removeThread(scope('stalled'), guard()), { code: 'BACKUP_CANCELLED' }); await entered.promise; await first;
+  const first = assert.rejects(f.backups.removeThread(scope('stalled'), guard()), { code: 'BACKUP_KEY_TIMEOUT' }); await entered.promise; await first;
   const queued = f.backups.removeThread(scope('next'), guard()); await flush(); assert.deepEqual(f.keys, ['stalled']);
   release.resolve('synthetic-only-password-material-32-characters'); await queued;
   assert.deepEqual(f.locations, ['next']); assert.equal(calls, 1); assert.deepEqual(f.purged, ['next']);
